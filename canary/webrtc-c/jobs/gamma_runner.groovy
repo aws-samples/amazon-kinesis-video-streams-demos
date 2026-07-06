@@ -18,6 +18,25 @@ HAS_ERROR = false
 IS_ABORTED = false
 VIEWER_SESSION_RESULTS = [:]
 
+def pushKeepAlive(stageName) {
+    def region = params.AWS_DEFAULT_REGION ?: 'us-west-2'
+    def scenarioLabel = params.SCENARIO_LABEL ?: 'GammaTest'
+    def runnerLabel = params.RUNNER_LABEL ?: 'GammaTest'
+    def rc = sh(script: """
+        export PATH="/usr/local/bin:/usr/bin:\$PATH"
+        aws cloudwatch put-metric-data \
+            --namespace KinesisVideoSDKCanary \
+            --region ${region} \
+            --metric-data \
+                'MetricName=PipelineKeepAlive,Value=1.0,Unit=None,Dimensions=[{Name=Stage,Value=${stageName}},{Name=StorageWebRTCSDKCanaryLabel,Value=${scenarioLabel}},{Name=RunnerLabel,Value=${runnerLabel}}]'
+    """, returnStatus: true)
+    if (rc == 0) {
+        echo "KeepAlive: ${stageName}"
+    } else {
+        echo "KeepAlive: ${stageName} (emit failed, rc=${rc} — aws CLI may not be installed on this node)"
+    }
+}
+
 // Signal flag: set to true when the storage master build is complete and the binary
 // is about to start streaming. Viewers poll this instead of sleeping a fixed duration.
 MASTER_READY = false
@@ -50,6 +69,8 @@ def buildWebRTCProject(thing_prefix) {
         fi
         cd '${repoDir}' && git fetch origin '+refs/heads/*:refs/remotes/origin/*' && git checkout -f '${params.GIT_HASH}' && git reset --hard 'origin/${params.GIT_HASH}' 2>/dev/null || true
         flock -u 9"""
+
+    pushKeepAlive('GitCheckoutComplete')
 
     // Sync cleanup cron script if it changed
     sh """
@@ -202,6 +223,7 @@ def runViewerSessions(viewerId = "", waitMinutes = 2, viewerCount = "1", stagger
                     echo "WARNING: audio-source.wav not available; this viewer does not send audio, continuing"
                 fi
             """
+            pushKeepAlive('ViewerPrepareComplete')
 
             if (waitMinutes > 0) {
                 echo "Waiting for master to be ready (timeout: ${waitMinutes} minutes)..."
@@ -282,6 +304,7 @@ def runViewerSessions(viewerId = "", waitMinutes = 2, viewerCount = "1", stagger
                 unstable err.toString()
             }
 
+            pushKeepAlive('ViewerSessionComplete')
             echo "${viewerId ? viewerId + ' ' : ''}viewer session completed"
         } finally {
             sh "rm -f '${env.WORKSPACE}/.in_use'"
@@ -409,6 +432,7 @@ def buildStorageCanary(isConsumer, params) {
         }
 
         def buildDir = "${env.HOME}/webrtc-c-storage-master/build"
+        pushKeepAlive('MasterStarted')
         withRunnerWrapper(envs) {
             // Timeout: duration + 5 min buffer. The C binary should exit on its own
             // after CANARY_DURATION_IN_SECONDS, but if it hangs (e.g., ICE agent
@@ -419,6 +443,7 @@ def buildStorageCanary(isConsumer, params) {
                     ./kvsWebrtcStorageSample"""
             }
         }
+        pushKeepAlive('MasterFinished')
     } else {
         def envs = (commonEnvs + consumerEnvs).collect{ k, v -> "${k}=${v}" }
         withRunnerWrapper(envs) {
@@ -938,6 +963,7 @@ pipeline {
         stage('Unset credentials') {
             steps {
                 script {
+                    pushKeepAlive('CleanupComplete')
                     env.AWS_ACCESS_KEY_ID = ''
                     env.AWS_SECRET_ACCESS_KEY = ''
                     env.AWS_SESSION_TOKEN = ''
