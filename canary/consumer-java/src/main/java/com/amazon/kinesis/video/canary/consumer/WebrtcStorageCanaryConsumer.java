@@ -12,6 +12,7 @@ import java.util.concurrent.Future;
 import java.lang.Exception;
 import java.text.MessageFormat;
 
+import com.amazonaws.ClientConfiguration;
 import com.amazonaws.auth.EnvironmentVariableCredentialsProvider;
 import com.amazonaws.regions.Regions;
 import com.amazonaws.services.cloudwatch.AmazonCloudWatch;
@@ -200,8 +201,21 @@ public class WebrtcStorageCanaryConsumer {
             final String clipEndpoint = mAmazonKinesisVideo.getDataEndpoint(endpointRequest).getDataEndpoint();
             logger.info("downloadClip: clipEndpoint=" + clipEndpoint);
 
+            // Bound the GetClip call so a stalled request can't hold the pipeline
+            // executor indefinitely. A timeout surfaces as an exception caught below,
+            // leaving no clip file; the runner can then finish instead of wedging.
+            // The payload download itself is additionally bounded by the socket
+            // timeout (fires only after 60s of complete silence, so it never
+            // interrupts an active large-clip download).
+            ClientConfiguration clipClientConfig = new ClientConfiguration()
+                    .withConnectionTimeout(10 * 1000)
+                    .withSocketTimeout(60 * 1000)
+                    .withRequestTimeout(2 * 60 * 1000)
+                    .withClientExecutionTimeout(10 * 60 * 1000);
+
             AmazonKinesisVideoArchivedMedia archivedMediaClient = AmazonKinesisVideoArchivedMediaClient
                     .builder()
+                    .withClientConfiguration(clipClientConfig)
                     .withCredentials(mCredentialsProvider)
                     .withEndpointConfiguration(
                             new com.amazonaws.client.builder.AwsClientBuilder.EndpointConfiguration(
