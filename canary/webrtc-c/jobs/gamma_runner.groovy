@@ -87,6 +87,7 @@ def buildWebRTCProject(thing_prefix) {
         export CANARY_ASSET_PREFIX='${params.CANARY_ASSET_PREFIX ?: ''}'
         export CANARY_ASSET_REGION='${params.CANARY_ASSET_REGION ?: ''}'
         export AWS_DEFAULT_REGION='${params.AWS_DEFAULT_REGION ?: 'us-west-2'}'
+        export CANARY_MEDIA_SOURCE='${params.CANARY_MEDIA_SOURCE ?: ''}'
         chmod a+x '${repoDir}/canary/webrtc-c/scripts/build-storage-master.sh' &&
         '${repoDir}/canary/webrtc-c/scripts/build-storage-master.sh' '${params.GIT_URL}' '${params.GIT_HASH}'"""
 
@@ -380,7 +381,8 @@ def buildStorageCanary(isConsumer, params) {
         'CANARY_NO_LOOP_FRAMES': params.NO_LOOP_FRAMES ?: false,
         'CANARY_FRAME_RATE': params.STORAGE_FPS ?: '',
         'CANARY_MEDIA_TYPE': env.CANARY_MEDIA_TYPE ?: '',
-        'CANARY_ASSET_SET': params.STORAGE_ASSET_SET ?: ''
+        'CANARY_ASSET_SET': params.STORAGE_ASSET_SET ?: '',
+        'CANARY_MEDIA_SOURCE': params.CANARY_MEDIA_SOURCE ?: ''
     ]
 
     def repoDir = "${env.HOME}/webrtc-c-storage-master/repo"
@@ -569,6 +571,7 @@ pipeline {
         booleanParam(name: 'NO_LOOP_FRAMES', defaultValue: false, description: 'Stop after sending all frames once instead of looping')
         string(name: 'STORAGE_FPS', defaultValue: '', description: 'Override storage master frame rate (e.g., 10 for low FPS test). Empty uses default 30 fps.')
         string(name: 'STORAGE_ASSET_SET', defaultValue: '', description: 'Video frame set to stream and verify against: empty=default h264SampleFrames, or e.g. h264SampleFrames-500kbps / -1mbps / -5mbps. All sets are fetched from S3 (see CANARY_ASSET_BUCKET).')
+        string(name: 'CANARY_MEDIA_SOURCE', defaultValue: '', description: 'Media source: empty/disk=pre-encoded frames, devicesrc=physical camera, testsrc=GStreamer test pattern, rtspsrc=RTSP. Non-disk values trigger a GStreamer-enabled build (requires libgstreamer1.0-dev on the sender node).')
         string(name: 'CANARY_ASSET_BUCKET', defaultValue: '', description: 'S3 bucket hosting the media assets (frame-set tarballs, opusSampleFrames.tar.gz, audio-source.wav). REQUIRED: the media is not in git; nodes fetch it once into a persistent cache.')
         string(name: 'CANARY_ASSET_PREFIX', defaultValue: '', description: 'S3 key prefix of the media assets, e.g. webrtc-canary/frame-sets/v1. REQUIRED (see CANARY_ASSET_BUCKET).')
         string(name: 'CANARY_ASSET_REGION', defaultValue: '', description: 'Region of the S3 asset bucket. May differ from AWS_DEFAULT_REGION. Empty falls back to AWS_DEFAULT_REGION.')
