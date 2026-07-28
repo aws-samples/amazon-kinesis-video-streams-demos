@@ -138,6 +138,23 @@ sync_build_assets() {
 # ---------------------------------------------------------------------------
 # 4. Check if rebuild is needed
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Derive GStreamer support from the job's runtime media source: any non-disk
+# CANARY_MEDIA_SOURCE (devicesrc / testsrc / rtspsrc) requires the GStreamer
+# build. ENABLE_GST_MEDIA_SOURCE, if set explicitly, overrides the derivation.
+# ---------------------------------------------------------------------------
+if [ -z "${ENABLE_GST_MEDIA_SOURCE:-}" ]; then
+    MEDIA_SOURCE="${CANARY_MEDIA_SOURCE:-disk}"
+    if [ "$MEDIA_SOURCE" != "disk" ]; then
+        ENABLE_GST_MEDIA_SOURCE=ON
+    else
+        ENABLE_GST_MEDIA_SOURCE=OFF
+    fi
+fi
+echo "GStreamer media source: ${ENABLE_GST_MEDIA_SOURCE} (CANARY_MEDIA_SOURCE='${CANARY_MEDIA_SOURCE:-}')"
+CURRENT_BUILD_FLAGS="gst=${ENABLE_GST_MEDIA_SOURCE}"
+BUILD_FLAGS_FILE="${BUILD_HOME}/.build-flags"
+
 CACHED_COMMIT=$(cat "$COMMIT_FILE" 2>/dev/null || echo "")
 CACHED_WEBRTC_VERSION=$(cat "$WEBRTC_VERSION_FILE" 2>/dev/null || echo "")
 BINARY_PATH="${BUILD_DIR}/kvsWebrtcStorageSample"
@@ -154,6 +171,9 @@ elif [ "$CURRENT_COMMIT" != "$CACHED_COMMIT" ]; then
     NEED_REBUILD=true
 elif [ "$CURRENT_WEBRTC_VERSION" != "$CACHED_WEBRTC_VERSION" ]; then
     echo "webrtc-c version changed ($CACHED_WEBRTC_VERSION -> $CURRENT_WEBRTC_VERSION), rebuild needed"
+    NEED_REBUILD=true
+elif [ "$CURRENT_BUILD_FLAGS" != "$(cat "$BUILD_FLAGS_FILE" 2>/dev/null || echo "")" ]; then
+    echo "Build flags changed ($(cat "$BUILD_FLAGS_FILE" 2>/dev/null || echo "<none>") -> $CURRENT_BUILD_FLAGS), rebuild needed"
     NEED_REBUILD=true
 else
     echo "No changes detected, skipping build"
@@ -172,11 +192,8 @@ BUILD_LOG="${LOGS_DIR}/build-$(date +%s).log"
 echo "Building... (log: $BUILD_LOG)"
 
 CMAKE_FLAGS="-DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=${BUILD_DIR}"
-# GStreamer media source (physical camera / RTSP / test source) for the
-# storage canary. Defaults OFF so hosts without libgstreamer1.0-dev build as
-# before; jobs that need the camera path (e.g. RPi) set
-# ENABLE_GST_MEDIA_SOURCE=ON in their environment.
-CMAKE_FLAGS="$CMAKE_FLAGS -DENABLE_GST_MEDIA_SOURCE=${ENABLE_GST_MEDIA_SOURCE:-OFF}"
+# GStreamer media source, derived above from CANARY_MEDIA_SOURCE.
+CMAKE_FLAGS="$CMAKE_FLAGS -DENABLE_GST_MEDIA_SOURCE=${ENABLE_GST_MEDIA_SOURCE}"
 if [ "$TLS_BACKEND" = "mbedtls" ]; then
     CMAKE_FLAGS="$CMAKE_FLAGS -DCANARY_USE_OPENSSL=OFF -DCANARY_USE_MBEDTLS=ON"
 fi
@@ -245,6 +262,7 @@ echo "Smoke test passed (exit $SMOKE_RC)"
 # ---------------------------------------------------------------------------
 echo "$CURRENT_COMMIT" > "$COMMIT_FILE"
 echo "$CURRENT_WEBRTC_VERSION" > "$WEBRTC_VERSION_FILE"
+echo "$CURRENT_BUILD_FLAGS" > "$BUILD_FLAGS_FILE"
 
 # Pin the fresh artifacts and stamps to disk immediately. Without this, a
 # power loss during the kernel writeback window leaves "valid" stamps
