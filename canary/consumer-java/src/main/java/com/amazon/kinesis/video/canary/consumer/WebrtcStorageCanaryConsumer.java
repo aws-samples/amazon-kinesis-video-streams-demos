@@ -267,6 +267,14 @@ public class WebrtcStorageCanaryConsumer {
     public static void main(final String[] args) throws Exception {
         BasicConfigurator.configure();
 
+        // Fail fast if anything escapes main(). Non-daemon timers created during a run
+        // can otherwise keep the JVM alive after main exits, leaving the pipeline
+        // waiting until its hard timeout.
+        Thread.currentThread().setUncaughtExceptionHandler((thread, throwable) -> {
+            logger.error("Fatal error in main, exiting: " + throwable.getMessage(), throwable);
+            System.exit(1);
+        });
+
         final Integer canaryRunTime = Integer.parseInt(System.getenv("CANARY_DURATION_IN_SECONDS"));
 
         logger.info("Stream name: " + mStreamName);
