@@ -9,6 +9,47 @@
 - `TOPIC_ARN`: passed from the caller repository's `KVS_NOTIFY_TOPIC_ARN` environment secret.
 - AWS credentials: configured by the caller with GitHub OIDC before this script runs.
 
+## Adding a new caller repository
+
+Configure the AWS trust and GitHub environment before merging the caller workflow. Do not let a workflow run create the environment implicitly, because an implicitly created environment has no secrets or protection rules.
+
+### 1. Prepare the AWS role privately
+
+Ask the infrastructure owner to authorize the new repository before adding secrets:
+
+- Restrict the GitHub OIDC trust policy to the repository's exact environment subject and audience `sts.amazonaws.com`. A typical subject is `repo:OWNER/REPOSITORY:environment:kvs-notify`; repositories using GitHub's immutable subject claims also include owner and repository IDs. Confirm the repository's subject format and never replace any part with a wildcard.
+- Limit the role's permissions to `sns:Publish` on the intended topic.
+- Obtain the exact role ARN and topic ARN through an approved private channel.
+
+This README intentionally contains no account IDs, role names, topic names or ARN values. Never put those values in a workflow, README, issue, pull request, commit, Actions variable or log output.
+
+### 2. Create the GitHub environment
+
+Repository administrators configure the environment in **Settings → Environments**:
+
+1. Select **New environment**, enter `kvs-notify`, and select **Configure environment**.
+2. Under **Deployment branches and tags**, choose **Selected branches and tags** and allow only the repository's default branch.
+3. Do not add a required reviewer when notifications must run automatically; manual approval would block every notification job before it can read the secrets.
+4. Under **Environment secrets**, add exactly these two secrets:
+   - `KVS_NOTIFY_ROLE_ARN`: the private ARN of the least-privilege GitHub OIDC role.
+   - `KVS_NOTIFY_TOPIC_ARN`: the private ARN of the intended SNS topic.
+
+Use environment secrets, not plaintext workflow values or environment variables. GitHub shows each secret name after creation but does not reveal its stored value.
+
+### 3. Add and verify the caller workflow
+
+Add `.github/workflows/kvs-notify.yml` to the new repository. Keep `environment: kvs-notify`, `id-token: write`, the two existing secret references and the shared checkout order unchanged.
+
+Before enabling notifications, verify:
+
+- the environment allows only the default branch;
+- both secret names exist under the `kvs-notify` environment;
+- the AWS trust policy names the exact repository and `kvs-notify` environment;
+- the workflow checks out only this trusted shared directory before AWS credentials are configured; and
+- Actions logs contain no secret values, account IDs or ARNs.
+
+See GitHub's public documentation for [managing environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) and [configuring OIDC in AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws).
+
 ## Central rollout policy
 
 Callers intentionally check out the demos default branch (`master`). A reviewed publisher change therefore reaches every caller automatically on its next event, without per-repository reference updates. This makes the demos default branch a shared execution trust boundary with a larger blast radius than an immutable commit pin.
