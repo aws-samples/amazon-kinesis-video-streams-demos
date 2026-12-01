@@ -78,7 +78,7 @@ The shared checkout must finish before AWS credentials are configured. The publi
 ## Updating
 
 1. Change the publisher on a feature branch in this repository.
-2. Run the shell syntax, fixture, injection, bot-filter and public-information checks.
+2. From the repository root, run `git fetch origin master`, then `bash -n .github/scripts/kvs-notify/publish-event.sh` and `git diff --check FETCH_HEAD...HEAD`. Run `git diff FETCH_HEAD...HEAD | grep -nE '[0-9]{12}|arn:aws[:]'` to find account IDs and ARNs, and read the diff for tokens and internal hostnames. The media-viewer canary in step 4 tests the publisher's behaviour.
 3. Obtain the required review and CODEOWNERS approval before merging.
 4. After merge, verify the merged default-branch SHA and immediately run the media-viewer canary.
 5. If the canary fails, revert the demos change before testing other callers.
