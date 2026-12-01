@@ -32,6 +32,35 @@ public final class CanaryConstants {
     public static final String LOW_FPS_LABEL = "StorageLowFps";
     public static final String GAMMA_LOW_FPS_LABEL = "GammaStorageLowFps";
 
+    // Bitrate-tuned periodic variants (asset set selects encoded bitrate).
+    // All three follow the same short-duration periodic pattern as PERIODIC_LABEL.
+    public static final String PERIODIC_500KBPS_LABEL = "StoragePeriodic-500kbps";
+    public static final String PERIODIC_1MBPS_LABEL = "StoragePeriodic-1mbps";
+    public static final String PERIODIC_5MBPS_LABEL = "StoragePeriodic-5mbps";
+    public static final String GAMMA_PERIODIC_500KBPS_LABEL = "GammaStoragePeriodic-500kbps";
+    public static final String GAMMA_PERIODIC_1MBPS_LABEL = "GammaStoragePeriodic-1mbps";
+    public static final String GAMMA_PERIODIC_5MBPS_LABEL = "GammaStoragePeriodic-5mbps";
+
+    // Viewer scenarios with a co-resident consumer (VIDEO_VERIFY_ENABLED). The consumer runs
+    // the same short-duration periodic verification path as PERIODIC_LABEL; the label carries
+    // the scenario name so metrics and dedup stay per-scenario.
+    public static final String WITH_VIEWER_LABEL = "StorageWithViewer";
+    public static final String TWO_VIEWERS_LABEL = "StorageTwoViewers";
+    public static final String THREE_VIEWERS_LABEL = "StorageThreeViewers";
+    public static final String GAMMA_WITH_VIEWER_LABEL = "GammaStorageWithViewer";
+    public static final String GAMMA_TWO_VIEWERS_LABEL = "GammaStorageTwoViewers";
+    public static final String GAMMA_THREE_VIEWERS_LABEL = "GammaStorageThreeViewers";
+
+    // Short-running Video+Audio master + Read-Only viewer (+ co-resident consumer), per bitrate
+    // asset set. Same short-duration periodic verification path as PERIODIC_LABEL; bitrate is
+    // kept in the label so the three variants stay distinguishable in metrics.
+    public static final String SHORT_VA_MASTER_RO_VIEWER_500KBPS_LABEL = "ShortVAMasterROViewer-500kbps";
+    public static final String SHORT_VA_MASTER_RO_VIEWER_1MBPS_LABEL = "ShortVAMasterROViewer-1mbps";
+    public static final String SHORT_VA_MASTER_RO_VIEWER_5MBPS_LABEL = "ShortVAMasterROViewer-5mbps";
+    public static final String GAMMA_SHORT_VA_MASTER_RO_VIEWER_500KBPS_LABEL = "GammaShortVAMasterROViewer-500kbps";
+    public static final String GAMMA_SHORT_VA_MASTER_RO_VIEWER_1MBPS_LABEL = "GammaShortVAMasterROViewer-1mbps";
+    public static final String GAMMA_SHORT_VA_MASTER_RO_VIEWER_5MBPS_LABEL = "GammaShortVAMasterROViewer-5mbps";
+
     public static final String CW_DIMENSION_INDIVIDUAL = "StorageWebRTCSDKCanaryStreamName";
     public static final String CW_DIMENSION_AGGREGATE = "StorageWebRTCSDKCanaryLabel";
 
