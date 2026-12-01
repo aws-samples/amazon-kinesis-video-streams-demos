@@ -1,0 +1,5 @@
+# The shared kvs-notify publisher runs with AWS credentials in every repository that calls it.
+# Changes to it, to this repository's caller workflow, and to this file need code owner approval.
+/.github/scripts/kvs-notify/ @aws-samples/amazon-kinesis-video-stream
+/.github/workflows/kvs-notify.yml @aws-samples/amazon-kinesis-video-stream
+/.github/CODEOWNERS @aws-samples/amazon-kinesis-video-stream

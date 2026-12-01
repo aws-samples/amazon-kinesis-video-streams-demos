@@ -1,0 +1,86 @@
+# Shared `kvs-notify` publisher
+
+`publish-event.sh` is the shared implementation used by the small `kvs-notify` caller workflow in each KVS public repository. The caller owns its event trigger, permissions, GitHub environment and secrets; this script only turns the trusted GitHub event file into a bounded JSON message and publishes it to the configured SNS topic.
+
+## Required caller environment
+
+- `GITHUB_EVENT_NAME`: supplied by GitHub Actions.
+- `GITHUB_EVENT_PATH`: supplied by GitHub Actions and must name a regular file.
+- `TOPIC_ARN`: passed from the caller repository's `KVS_NOTIFY_TOPIC_ARN` environment secret.
+- AWS credentials: configured by the caller with GitHub OIDC before this script runs.
+
+## Adding a new caller repository
+
+Configure the AWS trust and GitHub environment before merging the caller workflow. Do not let a workflow run create the environment implicitly, because an implicitly created environment has no secrets or protection rules.
+
+### 1. Prepare the AWS role privately
+
+Ask the infrastructure owner to authorize the new repository before adding secrets:
+
+- Restrict the GitHub OIDC trust policy to the repository's exact environment subject and audience `sts.amazonaws.com`. A typical subject is `repo:OWNER/REPOSITORY:environment:kvs-notify`; repositories using GitHub's immutable subject claims also include owner and repository IDs. Confirm the repository's subject format and never replace any part with a wildcard.
+- Limit the role's permissions to `sns:Publish` on the intended topic.
+- Obtain the exact role ARN and topic ARN through an approved private channel.
+
+This README intentionally contains no account IDs, role names, topic names or ARN values. Never put those values in a workflow, README, issue, pull request, commit, Actions variable or log output.
+
+### 2. Create the GitHub environment
+
+Repository administrators configure the environment in **Settings → Environments**:
+
+1. Select **New environment**, enter `kvs-notify`, and select **Configure environment**.
+2. Under **Deployment branches and tags**, choose **Selected branches and tags** and allow only the repository's default branch.
+3. Do not add a required reviewer when notifications must run automatically; manual approval would block every notification job before it can read the secrets.
+4. Under **Environment secrets**, add exactly these two secrets:
+   - `KVS_NOTIFY_ROLE_ARN`: the private ARN of the least-privilege GitHub OIDC role.
+   - `KVS_NOTIFY_TOPIC_ARN`: the private ARN of the intended SNS topic.
+
+Use environment secrets, not plaintext workflow values or environment variables. GitHub shows each secret name after creation but does not reveal its stored value.
+
+### 3. Allow the `pull_request_target` trigger
+
+From December 2, 2026, GitHub blocks `pull_request_target` in public repositories unless an Actions event policy allows it. Without that policy, issue notifications still run but pull request notifications never do.
+
+Add an Actions event policy that applies to the repository and allows the `pull_request_target` and `issues` events for `.github/workflows/kvs-notify.yml` only. See GitHub's documentation [about Actions policies](https://docs.github.com/en/actions/concepts/about-actions-policies).
+
+### 4. Add and verify the caller workflow
+
+Add `.github/workflows/kvs-notify.yml` to the new repository. Keep `environment: kvs-notify`, `id-token: write`, the two existing secret references and the shared checkout order unchanged.
+
+Before enabling notifications, verify:
+
+- the environment allows only the default branch;
+- both secret names exist under the `kvs-notify` environment;
+- the AWS trust policy names the exact repository and `kvs-notify` environment;
+- an Actions event policy allows `pull_request_target` for `.github/workflows/kvs-notify.yml`;
+- the workflow checks out only this trusted shared directory before AWS credentials are configured; and
+- Actions logs contain no secret values, account IDs or ARNs.
+
+See GitHub's public documentation for [managing environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) and [configuring OIDC in AWS](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws).
+
+## Central rollout policy
+
+Callers intentionally check out the demos default branch (`master`). A reviewed publisher change therefore reaches every caller automatically on its next event, without per-repository reference updates. This makes the demos default branch a shared execution trust boundary with a larger blast radius than an immutable commit pin.
+
+The shared checkout must finish before AWS credentials are configured. The publisher then runs with the caller's temporary `sns:Publish` credentials. Because the job has `id-token: write`, the publisher can also request the job's OIDC token, so any IAM role that trusts `repo:OWNER/REPOSITORY:environment:kvs-notify` is reachable from it. Keep that subject trusted only by the publisher role.
+
+## Security contract
+
+- Protect the demos default branch from force pushes and deletion.
+- Require review and CODEOWNERS approval for `.github/scripts/kvs-notify/**`, `.github/workflows/kvs-notify.yml` and `.github/CODEOWNERS`, with **Require review from Code Owners** turned on for the demos default branch.
+- Pin third-party actions to immutable full commit SHAs even though the shared publisher tracks the demos default branch.
+- Keep the shared checkout before AWS credential configuration, scoped to this repository and directory, with persisted Git credentials disabled.
+- Keep the caller workflow on the caller repository's default branch and use its `kvs-notify` environment.
+- Never check out or execute pull request code under `pull_request_target`.
+- Pass untrusted event fields to `jq` only through `GITHUB_EVENT_PATH`; never interpolate them into shell source.
+- Filter bot-authored and draft pull requests.
+- Bound pull request bodies and titles before publication.
+
+## Updating
+
+1. Change the publisher on a feature branch in this repository.
+2. From the repository root, run `git fetch origin master`, then `bash -n .github/scripts/kvs-notify/publish-event.sh` and `git diff --check FETCH_HEAD...HEAD`. Run `git diff FETCH_HEAD...HEAD | grep -nE '[0-9]{12}|arn:aws[:]'` to find account IDs and ARNs, and read the diff for tokens and internal hostnames. The media-viewer canary in step 4 tests the publisher's behaviour.
+3. Obtain the required review and CODEOWNERS approval before merging.
+4. After merge, verify the merged default-branch SHA and immediately run the media-viewer canary.
+5. If the canary fails, revert the demos change before testing other callers.
+
+Caller workflows do not need updates when the shared publisher changes.
