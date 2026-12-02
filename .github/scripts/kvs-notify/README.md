@@ -9,6 +9,18 @@
 - `TOPIC_ARN`: passed from the caller repository's `KVS_NOTIFY_TOPIC_ARN` environment secret.
 - AWS credentials: configured by the caller with GitHub OIDC before this script runs.
 
+## Supported events
+
+The publisher accepts these caller events:
+
+- `pull_request_target`: `opened`, `ready_for_review`, `reopened` and `synchronize`;
+- `issue_comment`: `created`, `edited` and `deleted`, only when the issue is a non-draft pull request; and
+- `issues`: `opened`.
+
+PR intake events use `route=review`. New commits and PR comments use `route=notify-only`. The SNS message carries the route as a message attribute so routing remains explicit.
+
+A shared-script update changes how subscribed events are processed. It cannot add a GitHub event subscription. Each caller owns its `on:` block and must explicitly subscribe to every event it sends.
+
 ## Adding a new caller repository
 
 Configure the AWS trust and GitHub environment before merging the caller workflow. Do not let a workflow run create the environment implicitly, because an implicitly created environment has no secrets or protection rules.
@@ -36,11 +48,11 @@ Repository administrators configure the environment in **Settings → Environmen
 
 Use environment secrets, not plaintext workflow values or environment variables. GitHub shows each secret name after creation but does not reveal its stored value.
 
-### 3. Allow the `pull_request_target` trigger
+### 3. Allow the workflow events
 
-From December 2, 2026, GitHub blocks `pull_request_target` in public repositories unless an Actions event policy allows it. Without that policy, issue notifications still run but pull request notifications never do.
+From December 2, 2026, GitHub blocks some events in public repositories unless an Actions event policy allows them. Without that policy, the workflow may not start even when its `on:` block names the event.
 
-Add an Actions event policy that applies to the repository and allows the `pull_request_target` and `issues` events for `.github/workflows/kvs-notify.yml` only. See GitHub's documentation [about Actions policies](https://docs.github.com/en/actions/concepts/about-actions-policies).
+Add an Actions event policy that applies to the repository and allows `pull_request_target`, `issue_comment` and `issues` for `.github/workflows/kvs-notify.yml` only. See GitHub's documentation [about Actions policies](https://docs.github.com/en/actions/concepts/about-actions-policies).
 
 ### 4. Add and verify the caller workflow
 
@@ -51,7 +63,7 @@ Before enabling notifications, verify:
 - the environment allows only the default branch;
 - both secret names exist under the `kvs-notify` environment;
 - the AWS trust policy names the exact repository and `kvs-notify` environment;
-- an Actions event policy allows `pull_request_target` for `.github/workflows/kvs-notify.yml`;
+- an Actions event policy allows every event in `.github/workflows/kvs-notify.yml`;
 - the workflow checks out only this trusted shared directory before AWS credentials are configured; and
 - Actions logs contain no secret values, account IDs or ARNs.
 
@@ -72,15 +84,16 @@ The shared checkout must finish before AWS credentials are configured. The publi
 - Keep the caller workflow on the caller repository's default branch and use its `kvs-notify` environment.
 - Never check out or execute pull request code under `pull_request_target`.
 - Pass untrusted event fields to `jq` only through `GITHUB_EVENT_PATH`; never interpolate them into shell source.
-- Filter bot-authored and draft pull requests.
-- Bound pull request bodies and titles before publication.
+- Filter bot senders, bot-authored pull requests, all draft pull request activity and comments on regular issues.
+- Bound pull request bodies, titles and comment text before publication.
+- Route comments and new commits as `notify-only`; they must never enter the automatic-review queue.
 
 ## Updating
 
 1. Change the publisher on a feature branch in this repository.
-2. From the repository root, run `git fetch origin master`, then `bash -n .github/scripts/kvs-notify/publish-event.sh` and `git diff --check FETCH_HEAD...HEAD`. Run `git diff FETCH_HEAD...HEAD | grep -nE '[0-9]{12}|arn:aws[:]'` to find account IDs and ARNs, and read the diff for tokens and internal hostnames. The media-viewer canary in step 4 tests the publisher's behaviour.
+2. From the repository root, run `git fetch origin master`, then `bash -n .github/scripts/kvs-notify/publish-event.sh`, `bash .github/scripts/kvs-notify/test-publish-event.sh` and `git diff --check FETCH_HEAD...HEAD`. Run `git diff FETCH_HEAD...HEAD | grep -nE '[0-9]{12}|arn:aws[:]'` to find account IDs and ARNs, and read the diff for tokens and internal hostnames. The media-viewer canary in step 4 tests the publisher's behaviour.
 3. Obtain the required review and CODEOWNERS approval before merging.
 4. After merge, verify the merged default-branch SHA and immediately run the media-viewer canary.
 5. If the canary fails, revert the demos change before testing other callers.
 
-Caller workflows do not need updates when the shared publisher changes.
+Caller workflows do not need updates when only the shared publisher implementation changes. They do need an `on:` update when a new GitHub event is added.
