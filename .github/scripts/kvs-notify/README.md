@@ -1,6 +1,6 @@
 # Shared `kvs-notify` publisher
 
-`publish-event.sh` is the shared implementation used by the small `kvs-notify` caller workflow in each KVS public repository. The caller owns its event trigger, permissions, GitHub environment and secrets; this script only turns the trusted GitHub event file into a bounded JSON message and publishes it to the configured SNS topic.
+`publish_event.py` is the shared implementation used by the small `kvs-notify` caller workflow in each KVS public repository. The caller owns its event trigger, permissions, GitHub environment and secrets; this dependency-free Python program turns the trusted GitHub event file into a bounded JSON message and publishes it to the configured SNS topic without invoking a shell.
 
 ## Required caller environment
 
@@ -8,7 +8,8 @@
 - `GITHUB_EVENT_PATH`: supplied by GitHub Actions and must name a regular file.
 - `TOPIC_ARN`: passed from the caller repository's `KVS_NOTIFY_TOPIC_ARN` environment secret.
 - `GITHUB_TOKEN`: required only when the caller subscribes to `issue_comment`. Pass `${{ github.token }}` to the publish step and grant `pull-requests: read`. The publisher uses it to read the pull request's draft state and author before it publishes a comment.
-- AWS credentials: configured by the caller with GitHub OIDC before this script runs.
+- Python 3.9 or newer: provided by the GitHub Ubuntu runner. The publisher uses only the standard library.
+- AWS CLI: configured by the caller with GitHub OIDC before this program runs.
 
 ## Supported events
 
@@ -84,7 +85,8 @@ The shared checkout must finish before AWS credentials are configured. The publi
 - Keep the shared checkout before AWS credential configuration, scoped to this repository and directory, with persisted Git credentials disabled.
 - Keep the caller workflow on the caller repository's default branch and use its `kvs-notify` environment.
 - Never check out or execute pull request code under `pull_request_target`.
-- Pass untrusted event fields to `jq` only through `GITHUB_EVENT_PATH`; never interpolate them into shell source.
+- Parse untrusted event fields only from `GITHUB_EVENT_PATH` with Python's `json` module. Never evaluate them as Python or shell source.
+- Invoke AWS CLI with an argument list and `shell=False`; never construct a shell command from event data.
 - Filter bot senders, bot-authored pull requests, all draft pull request activity and comments on regular issues.
 - Bound pull request bodies, titles and comment text before publication.
 - Route comments and new commits as `notify-only`; they must never enter the automatic-review queue.
@@ -92,7 +94,7 @@ The shared checkout must finish before AWS credentials are configured. The publi
 ## Updating
 
 1. Change the publisher on a feature branch in this repository.
-2. From the repository root, run `git fetch origin master`, then `bash -n .github/scripts/kvs-notify/publish-event.sh`, `bash .github/scripts/kvs-notify/test-publish-event.sh` and `git diff --check FETCH_HEAD...HEAD`. Run `git diff FETCH_HEAD...HEAD | grep -nE '[0-9]{12}|arn:aws[:]'` to find account IDs and ARNs, and read the diff for tokens and internal hostnames. The media-viewer canary in step 4 tests the publisher's behaviour.
+2. From the repository root, run `git fetch origin master`, then `python3 .github/scripts/kvs-notify/test_publish_event.py -v`, `python3 -m py_compile .github/scripts/kvs-notify/publish_event.py .github/scripts/kvs-notify/test_publish_event.py` and `git diff --check FETCH_HEAD...HEAD`. Run `git diff FETCH_HEAD...HEAD | grep -nE '[0-9]{12}|arn:aws[:]'` to find account IDs and ARNs, and read the diff for tokens and internal hostnames. The media-viewer canary in step 4 tests the publisher's behaviour.
 3. Obtain the required review and CODEOWNERS approval before merging.
 4. After merge, verify the merged default-branch SHA and immediately run the media-viewer canary.
 5. If the canary fails, revert the demos change before testing other callers.
