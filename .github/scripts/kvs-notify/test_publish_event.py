@@ -7,9 +7,7 @@ import os
 import subprocess
 import tempfile
 import unittest
-import urllib.error
 from pathlib import Path
-from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("publish_event", HERE / "publish_event.py")
@@ -50,7 +48,7 @@ def pr_event(action="opened", sender=None, author=None, draft=False):
     }
 
 
-def comment_event(action="created", body="hello", sender=None, author=None, comment_author=None):
+def comment_event(action="created", body="hello", sender=None, author=None, comment_author=None, draft=False):
     return {
         "action": action,
         "repository": {"full_name": REPO},
@@ -60,6 +58,7 @@ def comment_event(action="created", body="hello", sender=None, author=None, comm
             "title": "Test PR",
             "html_url": PR_URL,
             "created_at": "2026-12-02T00:00:00Z",
+            "draft": draft,
             "user": author or user(),
             "pull_request": {"url": "https://api.github.com/repos/{}/pulls/42".format(REPO)},
         },
@@ -89,29 +88,6 @@ def issue_event():
     }
 
 
-def pr_state(draft=False, author=None):
-    return {
-        "number": 42,
-        "draft": draft,
-        "user": author or user(),
-        "base": {"repo": {"full_name": REPO}},
-    }
-
-
-class FakeResponse:
-    def __init__(self, value):
-        self.value = value
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-    def read(self, limit):
-        return json.dumps(self.value).encode("utf-8")[:limit]
-
-
 class BuildMessageTests(unittest.TestCase):
     def test_pr_routes(self):
         expected = {
@@ -137,56 +113,55 @@ class BuildMessageTests(unittest.TestCase):
         self.assertEqual(message["url"], "https://github.com/{}/issues/9".format(REPO))
 
     def test_comment(self):
-        with mock.patch.object(publisher, "fetch_pr_state", return_value=pr_state()):
-            message = publisher.build_message("issue_comment", comment_event(), "TOKEN_FOR_TEST")
+        message = publisher.build_message("issue_comment", comment_event())
         self.assertEqual(message["kind"], "pr_activity")
         self.assertEqual(message["route"], "notify-only")
         self.assertEqual(message["activity"]["body"], "hello")
+        self.assertEqual(message["activity"]["path"], "")
+        self.assertIsNone(message["activity"]["line"])
         self.assertFalse(message["draft"])
 
     def test_deleted_comment_drops_body(self):
-        with mock.patch.object(publisher, "fetch_pr_state", return_value=pr_state()):
-            message = publisher.build_message(
-                "issue_comment", comment_event("deleted", "must disappear"), "TOKEN_FOR_TEST"
-            )
+        message = publisher.build_message("issue_comment", comment_event("deleted", "must disappear"))
         self.assertEqual(message["activity"]["body"], "")
 
     def test_comment_body_is_bounded_and_inert(self):
         body = "$(touch should-not-run)" + "x" * 1500
-        with mock.patch.object(publisher, "fetch_pr_state", return_value=pr_state()):
-            message = publisher.build_message("issue_comment", comment_event(body=body), "TOKEN_FOR_TEST")
+        message = publisher.build_message("issue_comment", comment_event(body=body))
         self.assertEqual(len(message["activity"]["body"]), 1000)
         self.assertTrue(message["activity"]["body"].startswith("$(touch should-not-run)"))
 
     def test_draft_activity_is_filtered(self):
         with self.assertRaises(publisher.FilteredEvent):
             publisher.build_message("pull_request_target", pr_event("synchronize", draft=True))
-        with mock.patch.object(publisher, "fetch_pr_state", return_value=pr_state(draft=True)):
-            with self.assertRaises(publisher.FilteredEvent):
-                publisher.build_message("issue_comment", comment_event(), "TOKEN_FOR_TEST")
+        with self.assertRaises(publisher.FilteredEvent):
+            publisher.build_message("issue_comment", comment_event(draft=True))
+        missing = comment_event()
+        del missing["issue"]["draft"]
+        with self.assertRaises(publisher.FilteredEvent):
+            publisher.build_message("issue_comment", missing)
 
     def test_bot_pr_and_bot_senders_are_filtered(self):
         bot = user("dependabot[bot]", "Bot")
         for event in (pr_event(author=bot), pr_event(sender=bot)):
             with self.assertRaises(publisher.FilteredEvent):
                 publisher.build_message("pull_request_target", event)
-        with mock.patch.object(publisher, "fetch_pr_state", return_value=pr_state()):
-            with self.assertRaises(publisher.FilteredEvent):
-                publisher.build_message("issue_comment", comment_event(sender=bot), "TOKEN_FOR_TEST")
-            with self.assertRaises(publisher.FilteredEvent):
-                publisher.build_message("issue_comment", comment_event(comment_author=bot), "TOKEN_FOR_TEST")
+        with self.assertRaises(publisher.FilteredEvent):
+            publisher.build_message("issue_comment", comment_event(sender=bot))
+        with self.assertRaises(publisher.FilteredEvent):
+            publisher.build_message("issue_comment", comment_event(author=bot))
+        with self.assertRaises(publisher.FilteredEvent):
+            publisher.build_message("issue_comment", comment_event(comment_author=bot))
 
-    def test_regular_issue_comment_is_filtered_before_api(self):
+    def test_regular_issue_comment_is_filtered(self):
         event = comment_event()
         del event["issue"]["pull_request"]
-        with mock.patch.object(publisher, "fetch_pr_state") as fetch:
-            with self.assertRaises(publisher.FilteredEvent):
-                publisher.build_message("issue_comment", event, "TOKEN_FOR_TEST")
-        fetch.assert_not_called()
+        with self.assertRaises(publisher.FilteredEvent):
+            publisher.build_message("issue_comment", event)
 
     def test_review_events_are_unsupported(self):
         with self.assertRaises(publisher.FilteredEvent):
-            publisher.build_message("pull_request_review", {"action": "submitted"}, "TOKEN_FOR_TEST")
+            publisher.build_message("pull_request_review", {"action": "submitted"})
 
     def test_invalid_pr_fields_fail_closed(self):
         cases = []
@@ -199,49 +174,47 @@ class BuildMessageTests(unittest.TestCase):
         bad = pr_event()
         bad["pull_request"]["html_url"] = "https://example.com/pr/42"
         cases.append(bad)
+        bad = comment_event()
+        bad["comment"]["html_url"] = "https://example.com/comment/7"
+        cases.append(bad)
         for event in cases:
             with self.subTest(event=event):
+                name = "issue_comment" if "comment" in event else "pull_request_target"
                 with self.assertRaises(publisher.InvalidEvent):
-                    publisher.build_message("pull_request_target", event)
-
-
-class GitHubLookupTests(unittest.TestCase):
-    def test_token_is_header_and_url_is_fixed(self):
-        seen = {}
-
-        def opener(request, timeout):
-            seen["url"] = request.full_url
-            seen["headers"] = dict(request.header_items())
-            seen["timeout"] = timeout
-            return FakeResponse(pr_state())
-
-        value = publisher.fetch_pr_state(REPO, 42, "TOKEN_FOR_TEST", opener=opener, sleeper=lambda _: None)
-        self.assertEqual(value["number"], 42)
-        self.assertEqual(seen["url"], "https://api.github.com/repos/{}/pulls/42".format(REPO))
-        self.assertEqual(seen["headers"]["Authorization"], "Bearer TOKEN_FOR_TEST")
-        self.assertEqual(seen["timeout"], 20)
-
-    def test_transient_reads_retry(self):
-        calls = []
-
-        def opener(request, timeout):
-            calls.append(request.full_url)
-            if len(calls) < 3:
-                raise urllib.error.HTTPError(request.full_url, 503, "unavailable", {}, None)
-            return FakeResponse(pr_state())
-
-        publisher.fetch_pr_state(REPO, 42, "TOKEN_FOR_TEST", opener=opener, sleeper=lambda _: None)
-        self.assertEqual(len(calls), 3)
-
-    def test_redirect_is_refused(self):
-        request = urllib.request.Request("https://api.github.com/repos/x/y/pulls/1")
-        handler = publisher.NoRedirect()
-        with self.assertRaises(urllib.error.HTTPError):
-            handler.redirect_request(request, None, 302, "redirect", {}, "https://example.com/")
+                    publisher.build_message(name, event)
 
 
 class PublishTests(unittest.TestCase):
-    def test_aws_uses_argv_and_private_temp_file(self):
+    def test_route_attributes_for_each_pr_action(self):
+        expected = {
+            "opened": "review",
+            "ready_for_review": "review",
+            "reopened": "review",
+            "synchronize": "notify-only",
+        }
+
+        class Result:
+            returncode = 0
+
+        for action, route in expected.items():
+            with self.subTest(action):
+                seen = {}
+
+                def runner(args, **kwargs):
+                    seen["attrs"] = json.loads(args[args.index("--message-attributes") + 1])
+                    return Result()
+
+                message = publisher.build_message("pull_request_target", pr_event(action))
+                publisher.publish("test-topic", message, runner=runner)
+                self.assertEqual(
+                    seen["attrs"],
+                    {
+                        "route": {"DataType": "String", "StringValue": route},
+                        "event": {"DataType": "String", "StringValue": "pull_request_target"},
+                    },
+                )
+
+    def test_aws_uses_argv_private_temp_file_and_clean_env(self):
         message = publisher.build_message("pull_request_target", pr_event("synchronize"))
         seen = {}
 
@@ -258,20 +231,20 @@ class PublishTests(unittest.TestCase):
             seen["message"] = json.loads(Path(path).read_text(encoding="utf-8"))
             return Result()
 
-        publisher.publish("test-topic", message, runner=runner)
+        with mock_env(GITHUB_TOKEN="TOKEN_FOR_TEST"):
+            publisher.publish("test-topic", message, runner=runner)
         self.assertIsInstance(seen["args"], list)
         self.assertNotIn("shell", seen["kwargs"])
         self.assertEqual(seen["mode"], "0o600")
         self.assertEqual(seen["message"], message)
+        self.assertNotIn("GITHUB_TOKEN", seen["kwargs"]["env"])
         self.assertNotIn("TOKEN_FOR_TEST", json.dumps(seen))
-        attrs = json.loads(seen["args"][seen["args"].index("--message-attributes") + 1])
-        self.assertEqual(attrs["route"]["StringValue"], "notify-only")
 
-    def test_aws_failure_is_fixed_error(self):
+    def test_aws_failure_includes_exit_code(self):
         class Result:
-            returncode = 1
+            returncode = 255
 
-        with self.assertRaisesRegex(RuntimeError, "SNS publish failed"):
+        with self.assertRaisesRegex(RuntimeError, "SNS publish failed with exit code 255"):
             publisher.publish("test-topic", publisher.build_message("issues", issue_event()), runner=lambda *a, **k: Result())
 
 
@@ -288,6 +261,27 @@ class FileTests(unittest.TestCase):
             path.write_text("not json", encoding="utf-8")
             with self.assertRaises(publisher.InvalidEvent):
                 publisher.load_event(str(path))
+
+    def test_compatibility_wrapper(self):
+        wrapper = HERE / "publish-event.sh"
+        text = wrapper.read_text(encoding="utf-8")
+        self.assertIn('exec python3 "$(dirname "$0")/publish_event.py" "$@"', text)
+        subprocess.run(["bash", "-n", str(wrapper)], check=True)
+
+
+class mock_env:
+    def __init__(self, **updates):
+        self.updates = updates
+        self.original = None
+
+    def __enter__(self):
+        self.original = os.environ.copy()
+        os.environ.update(self.updates)
+        return self
+
+    def __exit__(self, *args):
+        os.environ.clear()
+        os.environ.update(self.original)
 
 
 if __name__ == "__main__":

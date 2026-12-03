@@ -1,13 +1,12 @@
 # Shared `kvs-notify` publisher
 
-`publish_event.py` is the shared implementation used by the small `kvs-notify` caller workflow in each KVS public repository. The caller owns its event trigger, permissions, GitHub environment and secrets; this dependency-free Python program turns the trusted GitHub event file into a bounded JSON message and publishes it to the configured SNS topic without invoking a shell.
+`publish_event.py` is the shared implementation used by the small `kvs-notify` caller workflow in each KVS public repository. The caller owns its event trigger, permissions, GitHub environment and secrets; this dependency-free Python program turns the trusted GitHub event file into a bounded JSON message and publishes it to the configured SNS topic without invoking a shell. `publish-event.sh` remains as a compatibility wrapper while existing callers move to the Python entry point.
 
 ## Required caller environment
 
 - `GITHUB_EVENT_NAME`: supplied by GitHub Actions.
 - `GITHUB_EVENT_PATH`: supplied by GitHub Actions and must name a regular file.
 - `TOPIC_ARN`: passed from the caller repository's `KVS_NOTIFY_TOPIC_ARN` environment secret.
-- `GITHUB_TOKEN`: required only when the caller subscribes to `issue_comment`. Pass `${{ github.token }}` to the publish step and grant `pull-requests: read`. The publisher uses it to read the pull request's draft state and author before it publishes a comment.
 - Python 3.9 or newer: provided by the GitHub Ubuntu runner. The publisher uses only the standard library.
 - AWS CLI: configured by the caller with GitHub OIDC before this program runs.
 

@@ -7,13 +7,9 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 MAX_EVENT_BYTES = 1_000_000
-MAX_GITHUB_RESPONSE_BYTES = 1_000_000
 MAX_TITLE = 300
 MAX_PR_BODY = 20_000
 MAX_COMMENT_BODY = 1_000
@@ -23,7 +19,6 @@ REF_RE = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,199}\Z")
 COMMENT_ACTIONS = frozenset(("created", "edited", "deleted"))
 PR_ACTIONS = frozenset(("opened", "ready_for_review", "reopened", "synchronize"))
 REVIEW_ACTIONS = frozenset(("opened", "ready_for_review", "reopened"))
-TRANSIENT_HTTP_CODES = frozenset((429, 500, 502, 503, 504))
 
 
 class FilteredEvent(Exception):
@@ -32,16 +27,6 @@ class FilteredEvent(Exception):
 
 class InvalidEvent(Exception):
     """Malformed event that must fail closed."""
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Never forward the GitHub token through a redirect."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
-
-
-URL_OPENER = urllib.request.build_opener(NoRedirect())
 
 
 def require_env(name):
@@ -199,66 +184,21 @@ def build_pr_message(event, action):
     return message
 
 
-def open_github(request, timeout):
-    return URL_OPENER.open(request, timeout=timeout)
-
-
-def fetch_pr_state(repo, number, token, opener=open_github, sleeper=time.sleep):
-    url = "https://api.github.com/repos/{}/pulls/{}".format(repo, number)
-    request = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": "Bearer " + token,
-            "User-Agent": "kvs-notify",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
-    for attempt in range(3):
-        try:
-            with opener(request, 20) as response:
-                data = response.read(MAX_GITHUB_RESPONSE_BYTES + 1)
-            if len(data) > MAX_GITHUB_RESPONSE_BYTES:
-                raise InvalidEvent("GitHub response too large")
-            value = json.loads(data.decode("utf-8"))
-            return require_dict(value)
-        except urllib.error.HTTPError as exc:
-            if exc.code not in TRANSIENT_HTTP_CODES or attempt == 2:
-                raise InvalidEvent("GitHub PR lookup failed") from exc
-        except (urllib.error.URLError, TimeoutError) as exc:
-            if attempt == 2:
-                raise InvalidEvent("GitHub PR lookup failed") from exc
-        except (UnicodeError, json.JSONDecodeError) as exc:
-            raise InvalidEvent("invalid GitHub response") from exc
-        sleeper(2**attempt)
-    raise AssertionError("unreachable")
-
-
-def validate_comment_pr(event, token, fetcher=None):
-    if fetcher is None:
-        fetcher = fetch_pr_state
+def validate_comment_pr(event):
     issue = require_dict(event.get("issue"))
     if not isinstance(issue.get("pull_request"), dict):
         raise FilteredEvent("regular issue comment")
     if is_bot(event.get("sender")) or is_bot(issue.get("user")):
         raise FilteredEvent("bot pull request or comment")
-    repo = repository_name(event)
-    number = require_int(issue, "number")
-    pr = fetcher(repo, number, token)
-    base_repo = require_dict(require_dict(pr.get("base")).get("repo"))
-    if require_int(pr, "number") != number or require_str(base_repo, "full_name", 200) != repo:
-        raise InvalidEvent("GitHub PR identity mismatch")
-    if pr.get("draft") is not False:
+    if issue.get("draft") is not False:
         raise FilteredEvent("draft pull request")
-    if is_bot(pr.get("user")):
-        raise FilteredEvent("bot pull request")
     return issue
 
 
-def build_comment_message(event, action, token):
+def build_comment_message(event, action):
     if action not in COMMENT_ACTIONS:
         raise FilteredEvent("unsupported comment action")
-    issue = validate_comment_pr(event, token)
+    issue = validate_comment_pr(event)
     comment = require_dict(event.get("comment"))
     if is_bot(comment.get("user")):
         raise FilteredEvent("bot comment")
@@ -277,6 +217,8 @@ def build_comment_message(event, action, token):
             "author_type": require_str(require_dict(comment.get("user")), "type", 32),
             "body": body,
             "url": comment_url,
+            "path": "",
+            "line": None,
             "created_at": require_str(comment, "created_at", 40),
             "updated_at": bounded_text(comment.get("updated_at"), 40),
         },
@@ -284,30 +226,27 @@ def build_comment_message(event, action, token):
     return message
 
 
-def build_message(event_name, event, github_token=None):
+def build_message(event_name, event):
     action = require_str(event, "action", 64)
     if event_name == "issues":
         return build_issue_message(event, action)
     if event_name == "pull_request_target":
         return build_pr_message(event, action)
     if event_name == "issue_comment":
-        if not github_token:
-            raise InvalidEvent("missing GitHub token")
-        return build_comment_message(event, action, github_token)
+        return build_comment_message(event, action)
     raise FilteredEvent("unsupported event")
 
 
 def publish(topic_arn, message, runner=subprocess.run):
-    route = message["route"]
-    event = message["event"]
     attributes = {
-        "route": {"DataType": "String", "StringValue": route},
-        "event": {"DataType": "String", "StringValue": event},
+        "route": {"DataType": "String", "StringValue": message["route"]},
+        "event": {"DataType": "String", "StringValue": message["event"]},
     }
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix="kvs-notify-", suffix=".json") as handle:
-        os.chmod(handle.name, 0o600)
-        json.dump(message, handle, ensure_ascii=False, separators=(",", ":"))
+        json.dump(message, handle, ensure_ascii=True, separators=(",", ":"))
         handle.flush()
+        child_env = os.environ.copy()
+        child_env.pop("GITHUB_TOKEN", None)
         result = runner(
             [
                 "aws",
@@ -325,9 +264,10 @@ def publish(topic_arn, message, runner=subprocess.run):
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=child_env,
         )
     if result.returncode != 0:
-        raise RuntimeError("SNS publish failed")
+        raise RuntimeError("SNS publish failed with exit code {}".format(result.returncode))
 
 
 def main():
@@ -335,17 +275,16 @@ def main():
         event_name = require_env("GITHUB_EVENT_NAME")
         event_path = require_env("GITHUB_EVENT_PATH")
         topic_arn = require_env("TOPIC_ARN")
-        token = os.environ.get("GITHUB_TOKEN")
         event = load_event(event_path)
-        message = build_message(event_name, event, token)
+        message = build_message(event_name, event)
         publish(topic_arn, message)
         print("Published event.")
         return 0
     except FilteredEvent as exc:
         print("Filtered out ({}).".format(exc))
         return 0
-    except (InvalidEvent, RuntimeError):
-        print("Publisher failed validation or delivery.", file=sys.stderr)
+    except (InvalidEvent, RuntimeError) as exc:
+        print("Publisher failed: {}.".format(exc), file=sys.stderr)
         return 64
 
 
