@@ -7,6 +7,7 @@
 - `GITHUB_EVENT_NAME`: supplied by GitHub Actions.
 - `GITHUB_EVENT_PATH`: supplied by GitHub Actions and must name a regular file.
 - `TOPIC_ARN`: passed from the caller repository's `KVS_NOTIFY_TOPIC_ARN` environment secret.
+- `GITHUB_TOKEN`: required only when the caller subscribes to `issue_comment`. Pass `${{ github.token }}` to the publish step and grant `pull-requests: read`. The publisher uses it to read the pull request's draft state and author before it publishes a comment.
 - AWS credentials: configured by the caller with GitHub OIDC before this script runs.
 
 ## Supported events
