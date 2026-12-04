@@ -4,6 +4,7 @@
 import importlib.util
 import json
 import os
+import random
 import subprocess
 import tempfile
 import unittest
@@ -174,6 +175,15 @@ class BuildMessageTests(unittest.TestCase):
         bad = pr_event()
         bad["pull_request"]["html_url"] = "https://example.com/pr/42"
         cases.append(bad)
+        bad = pr_event()
+        bad["before"] = "not-a-sha"
+        cases.append(bad)
+        bad = pr_event()
+        bad["pull_request"]["base"]["ref"] = "../escape"
+        cases.append(bad)
+        bad = pr_event()
+        bad["repository"]["full_name"] = "bad repo"
+        cases.append(bad)
         bad = comment_event()
         bad["comment"]["html_url"] = "https://example.com/comment/7"
         cases.append(bad)
@@ -182,6 +192,21 @@ class BuildMessageTests(unittest.TestCase):
                 name = "issue_comment" if "comment" in event else "pull_request_target"
                 with self.assertRaises(publisher.InvalidEvent):
                     publisher.build_message(name, event)
+
+    def test_malformed_payload_fuzz_fails_closed(self):
+        rng = random.Random(20261204)
+        keys = ["action", "repository", "sender", "issue", "pull_request", "comment"]
+        values = [None, True, False, 0, 1, "", "x", [], {}, {"login": "x"}]
+        for event_name in ("issues", "pull_request_target", "issue_comment", "unknown"):
+            for _ in range(200):
+                payload = {}
+                for _ in range(rng.randint(0, len(keys))):
+                    payload[rng.choice(keys)] = rng.choice(values)
+                try:
+                    result = publisher.build_message(event_name, payload)
+                except (publisher.FilteredEvent, publisher.InvalidEvent):
+                    continue
+                self.assertIsInstance(result, dict)
 
 
 class PublishTests(unittest.TestCase):
@@ -227,6 +252,7 @@ class PublishTests(unittest.TestCase):
             message_arg = args[args.index("--message") + 1]
             self.assertTrue(message_arg.startswith("file://"))
             path = message_arg[len("file://"):]
+            seen["path"] = path
             seen["mode"] = oct(os.stat(path).st_mode & 0o777)
             seen["message"] = json.loads(Path(path).read_text(encoding="utf-8"))
             return Result()
@@ -237,8 +263,19 @@ class PublishTests(unittest.TestCase):
         self.assertNotIn("shell", seen["kwargs"])
         self.assertEqual(seen["mode"], "0o600")
         self.assertEqual(seen["message"], message)
-        self.assertNotIn("GITHUB_TOKEN", seen["kwargs"]["env"])
+        child_env = seen["kwargs"].pop("env")
+        self.assertFalse("GITHUB_TOKEN" in child_env, "GITHUB_TOKEN reached the aws environment")
         self.assertNotIn("TOKEN_FOR_TEST", json.dumps(seen))
+        self.assertFalse(Path(seen["path"]).exists())
+
+    def test_maximum_message_stays_under_sns_limit(self):
+        event = pr_event("opened")
+        event["pull_request"]["title"] = "😀" * publisher.MAX_TITLE
+        event["pull_request"]["body"] = "😀" * publisher.MAX_PR_BODY
+        message = publisher.build_message("pull_request_target", event)
+        encoded = json.dumps(message, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        self.assertLess(len(encoded), 262_144)
+        self.assertGreater(len(encoded), 240_000)
 
     def test_aws_failure_includes_exit_code(self):
         class Result:
@@ -261,12 +298,55 @@ class FileTests(unittest.TestCase):
             path.write_text("not json", encoding="utf-8")
             with self.assertRaises(publisher.InvalidEvent):
                 publisher.load_event(str(path))
+            path.write_bytes(b"x" * (publisher.MAX_EVENT_BYTES + 1))
+            with self.assertRaises(publisher.InvalidEvent):
+                publisher.load_event(str(path))
 
     def test_compatibility_wrapper(self):
         wrapper = HERE / "publish-event.sh"
         text = wrapper.read_text(encoding="utf-8")
         self.assertIn('exec python3 "$(dirname "$0")/publish_event.py" "$@"', text)
         subprocess.run(["bash", "-n", str(wrapper)], check=True)
+
+    def test_compatibility_wrapper_end_to_end(self):
+        wrapper = HERE / "publish-event.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            event_path = root / "event.json"
+            args_path = root / "aws-args"
+            env_path = root / "aws-env"
+            event_path.write_text(json.dumps(issue_event()), encoding="utf-8")
+            aws = root / "aws"
+            aws.write_text(
+                "#!/usr/bin/env bash\n"
+                "printf '%s\\n' \"$@\" > \"$AWS_ARGS_FILE\"\n"
+                "printf '%s' \"${GITHUB_TOKEN-unset}\" > \"$AWS_ENV_FILE\"\n",
+                encoding="utf-8",
+            )
+            aws.chmod(0o700)
+            env = os.environ.copy()
+            env.update(
+                PATH=str(root) + os.pathsep + env["PATH"],
+                AWS_ARGS_FILE=str(args_path),
+                AWS_ENV_FILE=str(env_path),
+                GITHUB_EVENT_NAME="issues",
+                GITHUB_EVENT_PATH=str(event_path),
+                GITHUB_TOKEN="TOKEN_FOR_TEST",
+                TOPIC_ARN="test-topic",
+            )
+            result = subprocess.run(
+                ["bash", str(wrapper)],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "Published event.")
+            self.assertEqual(env_path.read_text(encoding="utf-8"), "unset")
+            args = args_path.read_text(encoding="utf-8").splitlines()
+            message_path = args[args.index("--message") + 1][len("file://"):]
+            self.assertFalse(Path(message_path).exists())
 
 
 class mock_env:
