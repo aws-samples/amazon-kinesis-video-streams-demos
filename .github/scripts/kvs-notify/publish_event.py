@@ -46,14 +46,14 @@ def require_str(obj, key, maximum, allow_empty=False):
     value = obj.get(key)
     minimum = 0 if allow_empty else 1
     if not isinstance(value, str) or not minimum <= len(value) <= maximum:
-        raise InvalidEvent("invalid string field")
+        raise InvalidEvent("invalid string field {}".format(key))
     return value
 
 
 def require_int(obj, key):
     value = obj.get(key)
     if isinstance(value, bool) or not isinstance(value, int) or not 0 < value < 2**53:
-        raise InvalidEvent("invalid integer field")
+        raise InvalidEvent("invalid integer field {}".format(key))
     return value
 
 
