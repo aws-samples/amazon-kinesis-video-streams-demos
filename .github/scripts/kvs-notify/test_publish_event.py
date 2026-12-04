@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Unit tests for the dependency-free kvs-notify publisher."""
 
+import copy
 import importlib.util
 import json
 import os
-import random
 import subprocess
 import tempfile
 import unittest
@@ -183,6 +183,7 @@ class BuildMessageTests(unittest.TestCase):
         cases.append(bad)
         bad = pr_event()
         bad["repository"]["full_name"] = "bad repo"
+        bad["pull_request"]["html_url"] = "https://github.com/bad repo/pull/42"
         cases.append(bad)
         bad = comment_event()
         bad["comment"]["html_url"] = "https://example.com/comment/7"
@@ -193,20 +194,38 @@ class BuildMessageTests(unittest.TestCase):
                 with self.assertRaises(publisher.InvalidEvent):
                     publisher.build_message(name, event)
 
-    def test_malformed_payload_fuzz_fails_closed(self):
-        rng = random.Random(20261204)
-        keys = ["action", "repository", "sender", "issue", "pull_request", "comment"]
-        values = [None, True, False, 0, 1, "", "x", [], {}, {"login": "x"}]
-        for event_name in ("issues", "pull_request_target", "issue_comment", "unknown"):
-            for _ in range(200):
-                payload = {}
-                for _ in range(rng.randint(0, len(keys))):
-                    payload[rng.choice(keys)] = rng.choice(values)
-                try:
-                    result = publisher.build_message(event_name, payload)
-                except (publisher.FilteredEvent, publisher.InvalidEvent):
-                    continue
-                self.assertIsInstance(result, dict)
+    def test_malformed_nested_fields_fail_closed(self):
+        cases = [
+            ("pull_request_target", pr_event(), ("repository",), [None, [], "repo"]),
+            ("pull_request_target", pr_event(), ("sender",), [None, [], "sender"]),
+            ("pull_request_target", pr_event(), ("pull_request",), [None, [], "pr"]),
+            ("pull_request_target", pr_event(), ("pull_request", "user"), [None, [], "user"]),
+            ("pull_request_target", pr_event(), ("pull_request", "head"), [None, [], "head"]),
+            ("pull_request_target", pr_event(), ("pull_request", "head", "repo"), [None, [], "repo"]),
+            ("pull_request_target", pr_event(), ("pull_request", "base"), [None, [], "base"]),
+            ("issue_comment", comment_event(), ("issue",), [None, [], "issue"]),
+            ("issue_comment", comment_event(), ("issue", "user"), [None, [], "user"]),
+            ("issue_comment", comment_event(), ("comment",), [None, [], "comment"]),
+            ("issue_comment", comment_event(), ("comment", "user"), [None, [], "user"]),
+            ("issues", issue_event(), ("issue",), [None, [], "issue"]),
+        ]
+        for event_name, original, path, values in cases:
+            for value in values:
+                with self.subTest(event=event_name, path=path, value=value):
+                    payload = copy.deepcopy(original)
+                    target = payload
+                    for key in path[:-1]:
+                        target = target[key]
+                    target[path[-1]] = value
+                    with self.assertRaises((publisher.InvalidEvent, publisher.FilteredEvent)):
+                        publisher.build_message(event_name, payload)
+
+    def test_validation_helpers_fail_closed(self):
+        with self.assertRaises(publisher.InvalidEvent):
+            publisher.repository_name({"repository": None})
+        with self.assertRaises(publisher.InvalidEvent):
+            publisher.pr_fields({"head": None, "base": {}})
+        self.assertTrue(publisher.is_bot(None))
 
 
 class PublishTests(unittest.TestCase):
@@ -247,6 +266,9 @@ class PublishTests(unittest.TestCase):
             returncode = 0
 
         def runner(args, **kwargs):
+            child_env = kwargs.pop("env")
+            seen["has_github_token"] = "GITHUB_TOKEN" in child_env
+            seen["has_token_value"] = "TOKEN_FOR_TEST" in child_env.values()
             seen["args"] = args
             seen["kwargs"] = kwargs
             message_arg = args[args.index("--message") + 1]
@@ -263,19 +285,41 @@ class PublishTests(unittest.TestCase):
         self.assertNotIn("shell", seen["kwargs"])
         self.assertEqual(seen["mode"], "0o600")
         self.assertEqual(seen["message"], message)
-        child_env = seen["kwargs"].pop("env")
-        self.assertFalse("GITHUB_TOKEN" in child_env, "GITHUB_TOKEN reached the aws environment")
+        self.assertFalse(seen["has_github_token"], "GITHUB_TOKEN reached the aws environment")
+        self.assertFalse(seen["has_token_value"], "GitHub token value reached the aws environment")
         self.assertNotIn("TOKEN_FOR_TEST", json.dumps(seen))
         self.assertFalse(Path(seen["path"]).exists())
 
     def test_maximum_message_stays_under_sns_limit(self):
+        repo = "a" * 100 + "/" + "b" * 99
         event = pr_event("opened")
+        event["repository"]["full_name"] = repo
+        event["sender"] = user("s" * 80, "U" * 32)
+        event["pull_request"]["html_url"] = "https://github.com/{}/pull/42".format(repo)
         event["pull_request"]["title"] = "😀" * publisher.MAX_TITLE
         event["pull_request"]["body"] = "😀" * publisher.MAX_PR_BODY
+        event["pull_request"]["user"] = user("u" * 80)
+        event["pull_request"]["created_at"] = "2" * 40
+        event["pull_request"]["author_association"] = "A" * 80
+        event["pull_request"]["base"]["ref"] = "r" * 200
         message = publisher.build_message("pull_request_target", event)
-        encoded = json.dumps(message, ensure_ascii=True, separators=(",", ":")).encode("ascii")
-        self.assertLess(len(encoded), 262_144)
-        self.assertGreater(len(encoded), 240_000)
+        seen = {}
+
+        class Result:
+            returncode = 0
+
+        def runner(args, **kwargs):
+            message_arg = args[args.index("--message") + 1]
+            path = message_arg[len("file://"):]
+            seen["message_size"] = os.path.getsize(path)
+            attrs = args[args.index("--message-attributes") + 1]
+            seen["attribute_size"] = len(attrs.encode("utf-8"))
+            return Result()
+
+        publisher.publish("test-topic", message, runner=runner)
+        total = seen["message_size"] + seen["attribute_size"]
+        self.assertLess(total, 262_144)
+        self.assertGreater(seen["message_size"], 244_000)
 
     def test_aws_failure_includes_exit_code(self):
         class Result:
@@ -298,7 +342,8 @@ class FileTests(unittest.TestCase):
             path.write_text("not json", encoding="utf-8")
             with self.assertRaises(publisher.InvalidEvent):
                 publisher.load_event(str(path))
-            path.write_bytes(b"x" * (publisher.MAX_EVENT_BYTES + 1))
+            path.write_text(json.dumps({"padding": "x" * publisher.MAX_EVENT_BYTES}), encoding="utf-8")
+            self.assertGreater(path.stat().st_size, publisher.MAX_EVENT_BYTES)
             with self.assertRaises(publisher.InvalidEvent):
                 publisher.load_event(str(path))
 
@@ -318,15 +363,17 @@ class FileTests(unittest.TestCase):
             event_path.write_text(json.dumps(issue_event()), encoding="utf-8")
             aws = root / "aws"
             aws.write_text(
-                "#!/usr/bin/env bash\n"
+                "#!/bin/bash\n"
                 "printf '%s\\n' \"$@\" > \"$AWS_ARGS_FILE\"\n"
                 "printf '%s' \"${GITHUB_TOKEN-unset}\" > \"$AWS_ENV_FILE\"\n",
                 encoding="utf-8",
             )
             aws.chmod(0o700)
+            (root / "python3").symlink_to("/usr/bin/python3")
+            (root / "dirname").symlink_to("/usr/bin/dirname")
             env = os.environ.copy()
             env.update(
-                PATH=str(root) + os.pathsep + env["PATH"],
+                PATH=str(root),
                 AWS_ARGS_FILE=str(args_path),
                 AWS_ENV_FILE=str(env_path),
                 GITHUB_EVENT_NAME="issues",
@@ -335,7 +382,7 @@ class FileTests(unittest.TestCase):
                 TOPIC_ARN="test-topic",
             )
             result = subprocess.run(
-                ["bash", str(wrapper)],
+                ["/bin/bash", str(wrapper)],
                 check=False,
                 capture_output=True,
                 text=True,
