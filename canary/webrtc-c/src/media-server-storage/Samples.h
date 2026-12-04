@@ -176,7 +176,8 @@ typedef struct {
     UINT64 prevRtpVideoBytesSent;
     UINT64 prevRtpAudioPacketsSent;
     UINT64 prevRtpAudioBytesSent;
-    UINT64 prevRtpStatsTs;
+    UINT64 prevRtpVideoStatsTs;
+    UINT64 prevRtpAudioStatsTs;
     std::atomic<UINT64> videoFramesGenerated;
     UINT64 videoBytesGenerated;
     DOUBLE framesPercentageDiscarded;

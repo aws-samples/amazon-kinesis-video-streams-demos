@@ -207,48 +207,60 @@ STATUS canaryRtpOutboundStats(UINT32 timerId, UINT64 currentTime, UINT64 customD
         // RTP media-level packets/bytes sent per second, per track (video + audio).
         // Distinct from the transport-level PacketsSentPerSecond above (ICE candidate pair, which
         // muxes RTP+RTCP+STUN across all tracks): these come from per-transceiver outbound-RTP
-        // stats (outboundRtpStreamStats.sent.*) — the same counters the RTCP Sender Report carries,
-        // split by media type. canaryMetrics already holds the video transceiver's OUTBOUND_RTP
-        // (fetched above); audio is fetched separately.
-        {
-            UINT64 rtpNowTs = pSampleStreamingSession->canaryMetrics.timestamp;
-            DOUBLE rtpDuration =
-                (DOUBLE)(rtpNowTs - pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpStatsTs) / HUNDREDS_OF_NANOS_IN_A_SECOND;
-
-            if (rtpDuration > 0) {
-                if (pSampleStreamingSession->pVideoRtcRtpTransceiver != NULL) {
-                    UINT64 vPkts = pSampleStreamingSession->canaryMetrics.rtcStatsObject.outboundRtpStreamStats.sent.packetsSent;
-                    UINT64 vBytes = pSampleStreamingSession->canaryMetrics.rtcStatsObject.outboundRtpStreamStats.sent.bytesSent;
+        // stats (outboundRtpStreamStats.sent.*), split by media type. Each track keeps its own
+        // sample timestamp so a failed query cannot make the next rate use a multi-interval
+        // counter delta with a single-interval duration.
+        if (pSampleStreamingSession->pVideoRtcRtpTransceiver != NULL) {
+            RtcStats rtcVideoOutboundMetrics;
+            rtcVideoOutboundMetrics.requestedTypeOfStats = RTC_STATS_TYPE_OUTBOUND_RTP;
+            if (STATUS_SUCCEEDED(rtcPeerConnectionGetMetrics(pSampleStreamingSession->pPeerConnection,
+                                                             pSampleStreamingSession->pVideoRtcRtpTransceiver,
+                                                             &rtcVideoOutboundMetrics))) {
+                UINT64 vPkts = rtcVideoOutboundMetrics.rtcStatsObject.outboundRtpStreamStats.sent.packetsSent;
+                UINT64 vBytes = rtcVideoOutboundMetrics.rtcStatsObject.outboundRtpStreamStats.sent.bytesSent;
+                DOUBLE videoDuration =
+                    (DOUBLE)(rtcVideoOutboundMetrics.timestamp -
+                             pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoStatsTs) /
+                    HUNDREDS_OF_NANOS_IN_A_SECOND;
+                if (videoDuration > 0 && vPkts >= pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoPacketsSent &&
+                    vBytes >= pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoBytesSent) {
                     DOUBLE vPktsPerSec =
-                        (DOUBLE)(vPkts - pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoPacketsSent) / rtpDuration;
+                        (DOUBLE)(vPkts - pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoPacketsSent) / videoDuration;
                     DOUBLE vBytesPerSec =
-                        (DOUBLE)(vBytes - pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoBytesSent) / rtpDuration;
+                        (DOUBLE)(vBytes - pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoBytesSent) / videoDuration;
                     Canary::Cloudwatch::getInstance().monitoring.pushRtpVideoPacketsSentPerSecond(vPktsPerSec);
                     Canary::Cloudwatch::getInstance().monitoring.pushRtpVideoBytesSentPerSecond(vBytesPerSec);
-                    pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoPacketsSent = vPkts;
-                    pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoBytesSent = vBytes;
                 }
+                pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoPacketsSent = vPkts;
+                pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoBytesSent = vBytes;
+                pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoStatsTs = rtcVideoOutboundMetrics.timestamp;
+            }
+        }
 
-                if (pSampleStreamingSession->pAudioRtcRtpTransceiver != NULL) {
-                    RtcStats rtcAudioOutboundMetrics;
-                    rtcAudioOutboundMetrics.requestedTypeOfStats = RTC_STATS_TYPE_OUTBOUND_RTP;
-                    if (STATUS_SUCCEEDED(rtcPeerConnectionGetMetrics(pSampleStreamingSession->pPeerConnection,
-                                                                     pSampleStreamingSession->pAudioRtcRtpTransceiver,
-                                                                     &rtcAudioOutboundMetrics))) {
-                        UINT64 aPkts = rtcAudioOutboundMetrics.rtcStatsObject.outboundRtpStreamStats.sent.packetsSent;
-                        UINT64 aBytes = rtcAudioOutboundMetrics.rtcStatsObject.outboundRtpStreamStats.sent.bytesSent;
-                        DOUBLE aPktsPerSec =
-                            (DOUBLE)(aPkts - pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioPacketsSent) / rtpDuration;
-                        DOUBLE aBytesPerSec =
-                            (DOUBLE)(aBytes - pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioBytesSent) / rtpDuration;
-                        Canary::Cloudwatch::getInstance().monitoring.pushRtpAudioPacketsSentPerSecond(aPktsPerSec);
-                        Canary::Cloudwatch::getInstance().monitoring.pushRtpAudioBytesSentPerSecond(aBytesPerSec);
-                        pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioPacketsSent = aPkts;
-                        pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioBytesSent = aBytes;
-                    }
+        if (pSampleStreamingSession->pAudioRtcRtpTransceiver != NULL) {
+            RtcStats rtcAudioOutboundMetrics;
+            rtcAudioOutboundMetrics.requestedTypeOfStats = RTC_STATS_TYPE_OUTBOUND_RTP;
+            if (STATUS_SUCCEEDED(rtcPeerConnectionGetMetrics(pSampleStreamingSession->pPeerConnection,
+                                                             pSampleStreamingSession->pAudioRtcRtpTransceiver,
+                                                             &rtcAudioOutboundMetrics))) {
+                UINT64 aPkts = rtcAudioOutboundMetrics.rtcStatsObject.outboundRtpStreamStats.sent.packetsSent;
+                UINT64 aBytes = rtcAudioOutboundMetrics.rtcStatsObject.outboundRtpStreamStats.sent.bytesSent;
+                DOUBLE audioDuration =
+                    (DOUBLE)(rtcAudioOutboundMetrics.timestamp -
+                             pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioStatsTs) /
+                    HUNDREDS_OF_NANOS_IN_A_SECOND;
+                if (audioDuration > 0 && aPkts >= pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioPacketsSent &&
+                    aBytes >= pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioBytesSent) {
+                    DOUBLE aPktsPerSec =
+                        (DOUBLE)(aPkts - pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioPacketsSent) / audioDuration;
+                    DOUBLE aBytesPerSec =
+                        (DOUBLE)(aBytes - pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioBytesSent) / audioDuration;
+                    Canary::Cloudwatch::getInstance().monitoring.pushRtpAudioPacketsSentPerSecond(aPktsPerSec);
+                    Canary::Cloudwatch::getInstance().monitoring.pushRtpAudioBytesSentPerSecond(aBytesPerSec);
                 }
-
-                pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpStatsTs = rtpNowTs;
+                pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioPacketsSent = aPkts;
+                pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioBytesSent = aBytes;
+                pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioStatsTs = rtcAudioOutboundMetrics.timestamp;
             }
         }
 
@@ -275,17 +287,6 @@ STATUS canaryRtpOutboundStats(UINT32 timerId, UINT64 currentTime, UINT64 customD
                     Canary::Cloudwatch::getInstance().monitoring.pushJitterBufferDelay(
                         avgJitterBufferDelayMs, Aws::CloudWatch::Model::StandardUnit::Milliseconds);
                 }
-
-                // Decode Time — average time (ms) to decode a frame. The SDK only populates this for
-                // video, so it stays 0 for the master's audio-only inbound and is gated out here.
-                // Kept for parity/future-proofing if the master ever receives video.
-                if (pInbound->framesDecoded > 0) {
-                    DOUBLE avgDecodeTimeMs = (pInbound->totalDecodeTime / (DOUBLE) pInbound->framesDecoded) * 1000.0;
-                    DLOGD("[Canary] DecodeTime: %lf ms (total=%lf s, frames=%u)", avgDecodeTimeMs, pInbound->totalDecodeTime,
-                          pInbound->framesDecoded);
-                    Canary::Cloudwatch::getInstance().monitoring.pushDecodeTime(
-                        avgDecodeTimeMs, Aws::CloudWatch::Model::StandardUnit::Milliseconds);
-                }
             }
         }
 
@@ -293,9 +294,10 @@ STATUS canaryRtpOutboundStats(UINT32 timerId, UINT64 currentTime, UINT64 customD
         // back about the stream the master is sending. This is the only packet-loss signal
         // available on the master: fractionLost is the loss fraction reported by the remote, and
         // roundTripTime is RR-based RTT. We query the video transceiver (the master's primary sent
-        // media). fractionLost/RTT are gated on reportsReceived > 0 so we don't emit a misleading
-        // constant 0 before any RR has arrived; reportsReceived itself is always emitted so a flat
-        // 0 (no reports at all) is visible on the graph.
+        // media). FractionLost is gated on reportsReceived > 0; RTT is gated on
+        // roundTripTimeMeasurements > 0 because early RRs may not carry a valid LSR.
+        // reportsReceived itself is always emitted so a flat 0 (no reports at all)
+        // is visible on the graph.
         if (pSampleStreamingSession->pVideoRtcRtpTransceiver != NULL) {
             RtcStats rtcRemoteInboundMetrics;
             rtcRemoteInboundMetrics.requestedTypeOfStats = RTC_STATS_TYPE_REMOTE_INBOUND_RTP;
@@ -307,13 +309,21 @@ STATUS canaryRtpOutboundStats(UINT32 timerId, UINT64 currentTime, UINT64 customD
                 Canary::Cloudwatch::getInstance().monitoring.pushRtcpReportsReceived(
                     (DOUBLE) pRemoteInbound->reportsReceived, Aws::CloudWatch::Model::StandardUnit::Count);
 
+                // FractionLost is the most recent RR's point sample, not an average over
+                // this 60-second metrics interval. It is 0..1 in the SDK; report percent.
                 if (pRemoteInbound->reportsReceived > 0) {
-                    // fractionLost is 0..1; report as a percentage for readability.
                     DOUBLE fractionLostPct = pRemoteInbound->fractionLost * 100.0;
-                    DLOGD("[Canary] Remote fractionLost: %lf %% (reportsReceived=%" PRIu64 ", rtcpRtt=%" PRIu64 " ms)", fractionLostPct,
-                          pRemoteInbound->reportsReceived, pRemoteInbound->roundTripTime);
+                    DLOGD("[Canary] Remote fractionLost: %lf %% (reportsReceived=%" PRIu64 ")", fractionLostPct,
+                          pRemoteInbound->reportsReceived);
                     Canary::Cloudwatch::getInstance().monitoring.pushFractionLost(
                         fractionLostPct, Aws::CloudWatch::Model::StandardUnit::Percent);
+                }
+
+                // An RR block can arrive before it carries a valid LSR/DLSR pair. Gate
+                // RTT on the SDK's measurement count so "not measured" is not emitted as 0 ms.
+                if (pRemoteInbound->roundTripTimeMeasurements > 0) {
+                    DLOGD("[Canary] RTCP round-trip time: %" PRIu64 " ms (measurements=%" PRIu64 ")", pRemoteInbound->roundTripTime,
+                          pRemoteInbound->roundTripTimeMeasurements);
                     Canary::Cloudwatch::getInstance().monitoring.pushRtcpRoundTripTime(
                         (DOUBLE) pRemoteInbound->roundTripTime, Aws::CloudWatch::Model::StandardUnit::Milliseconds);
                 }
@@ -512,7 +522,8 @@ VOID onConnectionStateChange(UINT64 customData, RTC_PEER_CONNECTION_STATE newSta
             pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoBytesSent = 0;
             pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioPacketsSent = 0;
             pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioBytesSent = 0;
-            pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpStatsTs = GETTIME();
+            pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpVideoStatsTs = GETTIME();
+            pSampleStreamingSession->canaryOutgoingRTPMetricsContext.prevRtpAudioStatsTs = GETTIME();
             CHK_STATUS(initMetricsTimers(pSampleStreamingSession));
             break;
         case RTC_PEER_CONNECTION_STATE_FAILED:
