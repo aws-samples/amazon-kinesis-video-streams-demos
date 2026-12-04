@@ -525,6 +525,12 @@ pipeline {
 
     options {
         skipDefaultCheckout()
+        // Whole-pipeline hard timeout: scenario duration + 35 min buffer (incremental
+        // build ~2-5 min, viewer wait, consumer runs DURATION+120s, GetClip + verify).
+        // Guarantees the executor is always released even if any step hangs
+        // (GetClip, git, flock, viewer waits, ...), so later triggers cannot
+        // accumulate behind an indefinitely running build.
+        timeout(time: params.DURATION_IN_SECONDS.toInteger() + 2100, unit: 'SECONDS')
     }
 
     parameters {
@@ -566,6 +572,7 @@ pipeline {
         string(name: 'CANARY_ASSET_PREFIX', defaultValue: '', description: 'S3 key prefix of the media assets, e.g. webrtc-canary/frame-sets/v1. REQUIRED (see CANARY_ASSET_BUCKET).')
         string(name: 'CANARY_ASSET_REGION', defaultValue: '', description: 'Region of the S3 asset bucket. May differ from AWS_DEFAULT_REGION. Empty falls back to AWS_DEFAULT_REGION.')
         string(name: 'JS_BRANCH', defaultValue: 'master', description: 'JS SDK branch name to clone and serve locally (default: master)')
+        string(name: 'STS_DURATION_SECONDS', defaultValue: '43200', description: 'STS session duration. Use 3600 for nodes with role-chained credentials (e.g. rpi5-master, whose IoT-certificate base credentials cap chained sessions at 1 hour).')
     }
     
     environment {
@@ -576,10 +583,13 @@ pipeline {
         stage('Skip if duplicate') {
             steps {
                 script {
-                    def myLabel = params.RUNNER_LABEL
+                    // Dedup on the scenario identifier so distinct scenarios don't skip each other.
+                    // Fall back to RUNNER_LABEL if SCENARIO_LABEL is unset (matches gamma_runner).
+                    def myLabel = params.SCENARIO_LABEL ?: params.RUNNER_LABEL
                     def runningBuilds = Jenkins.instance.getItemByFullName(env.JOB_NAME).builds.findAll { b ->
                         b.isBuilding() && b.number != currentBuild.number &&
-                        b.getAction(hudson.model.ParametersAction)?.getParameter('RUNNER_LABEL')?.value == myLabel
+                        (b.getAction(hudson.model.ParametersAction)?.getParameter('SCENARIO_LABEL')?.value ?:
+                         b.getAction(hudson.model.ParametersAction)?.getParameter('RUNNER_LABEL')?.value) == myLabel
                     }
                     if (runningBuilds) {
                         echo "Another ${myLabel} build is already running (#${runningBuilds[0].number}), skipping"
@@ -596,7 +606,11 @@ pipeline {
                     // Mark workspace as in-use to prevent cron cleanup
                     sh "touch '${env.WORKSPACE}/.in_use'"
 
-                    def assumeRoleOutput = sh(script: 'aws sts assume-role --role-arn $AWS_KVS_STS_ROLE_ARN --role-session-name roleSessionName --duration-seconds 43200 --output json',
+                    // Role-chained credentials (e.g. the Raspberry Pi node's IoT-certificate
+                    // base credentials) are hard-capped at 3600s by STS; EC2 instance-profile
+                    // nodes can use the full 43200s.
+                    def stsDuration = params.STS_DURATION_SECONDS ?: '43200'
+                    def assumeRoleOutput = sh(script: "aws sts assume-role --role-arn \$AWS_KVS_STS_ROLE_ARN --role-session-name roleSessionName --duration-seconds ${stsDuration} --output json",
                                                 returnStdout: true).trim()
                     def assumeRoleJson = readJSON text: assumeRoleOutput
 
@@ -674,14 +688,14 @@ pipeline {
                 }
             }
             parallel {
-                stage('StorageMaster') {
+                stage('SingleNodeStorageMaster') {
                     steps {
                         script {
                             buildStorageCanary(false, params)
                         }
                     }
                 }
-                stage('StorageConsumer') {
+                stage('SingleNodeStorageConsumer') {
                     steps {
                         script {
                             buildStorageCanary(true, params)
@@ -696,7 +710,7 @@ pipeline {
                 equals expected: true, actual: params.JS_STORAGE_VIEWER_JOIN
             }
             parallel {
-                stage('Continuous StorageMaster') {
+                stage('ViewerContinuousMaster') {
                     agent {
                         label params.MASTER_NODE_LABEL
                     }
@@ -732,8 +746,14 @@ pipeline {
                 // is watching, so master + consumer + viewer all exercise one session. Gated on
                 // VIDEO_VERIFY_ENABLED so plain viewer runs (no storage verification) are unaffected.
                 // Uses the same 156s window as the continuous master above.
-                stage('StorageConsumer') {
+                // NOTE: stage name must be unique across the whole pipeline — duplicate stage names
+                // break Jenkins' per-stage log attribution (logs show up under the wrong stage).
+                stage('ViewerStorageConsumer') {
                     when {
+                        // beforeAgent: evaluate the gate BEFORE allocating the consumer node.
+                        // Without it, declarative allocates the agent first, so a disabled
+                        // consumer still consumed an executor on CONSUMER_NODE_LABEL every run.
+                        beforeAgent true
                         equals expected: true, actual: params.VIDEO_VERIFY_ENABLED
                     }
                     agent {
@@ -760,7 +780,7 @@ pipeline {
                 equals expected: true, actual: params.JS_STORAGE_TWO_VIEWERS
             }
             parallel {
-                stage('Continuous StorageMaster') {
+                stage('TwoViewersContinuousMaster') {
                     agent {
                         label params.MASTER_NODE_LABEL
                     }
@@ -779,7 +799,7 @@ pipeline {
                         }
                     }
                 }
-                stage('StorageViewer1') {
+                stage('TwoViewersViewer1') {
                     agent {
                         label params.STORAGE_VIEWER_ONE_NODE_LABEL
                     }
@@ -792,7 +812,7 @@ pipeline {
                         }
                     }
                 }
-                stage('StorageViewer2') {
+                stage('TwoViewersViewer2') {
                     agent {
                         label params.STORAGE_VIEWER_TWO_NODE_LABEL
                     }
@@ -807,8 +827,9 @@ pipeline {
                 }
                 // Co-resident consumer (see single-viewer stage). Gated on VIDEO_VERIFY_ENABLED so
                 // master + 2 viewers + consumer all exercise the same continuous master session.
-                stage('StorageConsumer') {
+                stage('TwoViewersStorageConsumer') {
                     when {
+                        beforeAgent true
                         equals expected: true, actual: params.VIDEO_VERIFY_ENABLED
                     }
                     agent {
@@ -835,7 +856,7 @@ pipeline {
                 equals expected: true, actual: params.JS_STORAGE_THREE_VIEWERS
             }
             parallel {
-                stage('Continuous StorageMaster') {
+                stage('ThreeViewersContinuousMaster') {
                     agent {
                         label params.MASTER_NODE_LABEL
                     }
@@ -854,7 +875,7 @@ pipeline {
                         }
                     }
                 }
-                stage('StorageViewer1') {
+                stage('ThreeViewersViewer1') {
                     agent {
                         label params.STORAGE_VIEWER_ONE_NODE_LABEL
                     }
@@ -867,7 +888,7 @@ pipeline {
                         }
                     }
                 }
-                stage('StorageViewer2') {
+                stage('ThreeViewersViewer2') {
                     agent {
                         label params.STORAGE_VIEWER_TWO_NODE_LABEL
                     }
@@ -895,8 +916,9 @@ pipeline {
                 }
                 // Co-resident consumer (see single-viewer stage). Gated on VIDEO_VERIFY_ENABLED so
                 // master + 3 viewers + consumer all exercise the same continuous master session.
-                stage('StorageConsumer') {
+                stage('ThreeViewersStorageConsumer') {
                     when {
+                        beforeAgent true
                         equals expected: true, actual: params.VIDEO_VERIFY_ENABLED
                     }
                     agent {

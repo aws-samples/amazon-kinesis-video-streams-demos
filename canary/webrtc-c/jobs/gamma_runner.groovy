@@ -18,6 +18,25 @@ HAS_ERROR = false
 IS_ABORTED = false
 VIEWER_SESSION_RESULTS = [:]
 
+def pushKeepAlive(stageName) {
+    def region = params.AWS_DEFAULT_REGION ?: 'us-west-2'
+    def scenarioLabel = params.SCENARIO_LABEL ?: 'GammaTest'
+    def runnerLabel = params.RUNNER_LABEL ?: 'GammaTest'
+    def rc = sh(script: """
+        export PATH="/usr/local/bin:/usr/bin:\$PATH"
+        aws cloudwatch put-metric-data \
+            --namespace KinesisVideoSDKCanary \
+            --region ${region} \
+            --metric-data \
+                'MetricName=PipelineKeepAlive,Value=1.0,Unit=None,Dimensions=[{Name=Stage,Value=${stageName}},{Name=StorageWebRTCSDKCanaryLabel,Value=${scenarioLabel}},{Name=RunnerLabel,Value=${runnerLabel}}]'
+    """, returnStatus: true)
+    if (rc == 0) {
+        echo "KeepAlive: ${stageName}"
+    } else {
+        echo "KeepAlive: ${stageName} (emit failed, rc=${rc} — aws CLI may not be installed on this node)"
+    }
+}
+
 // Signal flag: set to true when the storage master build is complete and the binary
 // is about to start streaming. Viewers poll this instead of sleeping a fixed duration.
 MASTER_READY = false
@@ -50,6 +69,8 @@ def buildWebRTCProject(thing_prefix) {
         fi
         cd '${repoDir}' && git fetch origin '+refs/heads/*:refs/remotes/origin/*' && git checkout -f '${params.GIT_HASH}' && git reset --hard 'origin/${params.GIT_HASH}' 2>/dev/null || true
         flock -u 9"""
+
+    pushKeepAlive('GitCheckoutComplete')
 
     // Sync cleanup cron script if it changed
     sh """
@@ -202,6 +223,7 @@ def runViewerSessions(viewerId = "", waitMinutes = 2, viewerCount = "1", stagger
                     echo "WARNING: audio-source.wav not available; this viewer does not send audio, continuing"
                 fi
             """
+            pushKeepAlive('ViewerPrepareComplete')
 
             if (waitMinutes > 0) {
                 echo "Waiting for master to be ready (timeout: ${waitMinutes} minutes)..."
@@ -282,6 +304,7 @@ def runViewerSessions(viewerId = "", waitMinutes = 2, viewerCount = "1", stagger
                 unstable err.toString()
             }
 
+            pushKeepAlive('ViewerSessionComplete')
             echo "${viewerId ? viewerId + ' ' : ''}viewer session completed"
         } finally {
             sh "rm -f '${env.WORKSPACE}/.in_use'"
@@ -409,16 +432,23 @@ def buildStorageCanary(isConsumer, params) {
         }
 
         def buildDir = "${env.HOME}/webrtc-c-storage-master/build"
+        pushKeepAlive('MasterStarted')
         withRunnerWrapper(envs) {
             // Timeout: duration + 5 min buffer. The C binary should exit on its own
             // after CANARY_DURATION_IN_SECONDS, but if it hangs (e.g., ICE agent
             // threads not cleaned up after connection failure), Jenkins kills it.
             timeout(time: params.DURATION_IN_SECONDS.toInteger() + 900, unit: 'SECONDS') {
+                // stdbuf -oL: line-buffer stdout. Through a Jenkins pipe stdout is
+                // fully buffered, so if the binary segfaults (e.g. the SDK's ARM64
+                // signaling-teardown crash) every unflushed log line dies with the
+                // process and the console shows only garbage. Line buffering makes
+                // the pre-crash log lines reach the console.
                 sh """
                     cd ${buildDir} &&
-                    ./kvsWebrtcStorageSample"""
+                    stdbuf -oL ./kvsWebrtcStorageSample"""
             }
         }
+        pushKeepAlive('MasterFinished')
     } else {
         def envs = (commonEnvs + consumerEnvs).collect{ k, v -> "${k}=${v}" }
         withRunnerWrapper(envs) {
@@ -501,11 +531,15 @@ pipeline {
     parameters {
         string(name: 'AWS_KVS_LOG_LEVEL', defaultValue: '2')
         string(name: 'LOG_GROUP_NAME', defaultValue: 'WebrtcSDK')
-        string(name: 'MASTER_NODE_LABEL', defaultValue: 'webrtc-storage-master')
-        string(name: 'STORAGE_VIEWER_NODE_LABEL', defaultValue: 'webrtc-storage-viewer')
-        string(name: 'STORAGE_VIEWER_ONE_NODE_LABEL', defaultValue: 'webrtc-storage-multi-viewer-1')
-        string(name: 'STORAGE_VIEWER_TWO_NODE_LABEL', defaultValue: 'webrtc-storage-multi-viewer-2')
-        string(name: 'STORAGE_VIEWER_THREE_NODE_LABEL', defaultValue: 'webrtc-storage-consumer')
+        // Node label defaults MUST point at gamma nodes. These used to default to the
+        // prod labels (webrtc-storage-*), so any cron entry or manual run that forgot
+        // to override them silently landed gamma work on prod hosts (shared build-dir
+        // wipes, executor contention).
+        string(name: 'MASTER_NODE_LABEL', defaultValue: 'gamma-webrtc-storage-master')
+        string(name: 'STORAGE_VIEWER_NODE_LABEL', defaultValue: 'gamma-webrtc-storage-viewer')
+        string(name: 'STORAGE_VIEWER_ONE_NODE_LABEL', defaultValue: 'gamma-webrtc-storage-viewer')
+        string(name: 'STORAGE_VIEWER_TWO_NODE_LABEL', defaultValue: 'gamma-webrtc-storage-viewer')
+        string(name: 'STORAGE_VIEWER_THREE_NODE_LABEL', defaultValue: 'gamma-webrtc-storage-viewer')
         string(name: 'RUNNER_LABEL', defaultValue: 'GammaTest')
         string(name: 'SCENARIO_LABEL', defaultValue: 'GammaTest')
         string(name: 'DURATION_IN_SECONDS', defaultValue: '156')
@@ -522,7 +556,7 @@ pipeline {
         booleanParam(name: 'IS_STORAGE', defaultValue: false, description: 'Run storage master + consumer test')
         booleanParam(name: 'IS_STORAGE_SINGLE_NODE', defaultValue: false, description: 'Run master and consumer on same node')
         booleanParam(name: 'VIDEO_VERIFY_ENABLED', defaultValue: false, description: 'Enable consumer-side video verification via GetClip')
-        string(name: 'CONSUMER_NODE_LABEL', defaultValue: 'webrtc-storage-consumer')
+        string(name: 'CONSUMER_NODE_LABEL', defaultValue: 'gamma-webrtc-storage-consumer')
         booleanParam(name: 'JS_STORAGE_VIEWER_JOIN', defaultValue: false)
         booleanParam(name: 'JS_STORAGE_TWO_VIEWERS', defaultValue: false)
         booleanParam(name: 'JS_STORAGE_THREE_VIEWERS', defaultValue: false)
@@ -539,10 +573,27 @@ pipeline {
         string(name: 'CANARY_ASSET_PREFIX', defaultValue: '', description: 'S3 key prefix of the media assets, e.g. webrtc-canary/frame-sets/v1. REQUIRED (see CANARY_ASSET_BUCKET).')
         string(name: 'CANARY_ASSET_REGION', defaultValue: '', description: 'Region of the S3 asset bucket. May differ from AWS_DEFAULT_REGION. Empty falls back to AWS_DEFAULT_REGION.')
         string(name: 'JS_BRANCH', defaultValue: 'master', description: 'JS SDK branch name to clone and serve locally (default: master)')
+        string(name: 'STS_DURATION_SECONDS', defaultValue: '43200', description: 'STS session duration. Use 3600 for nodes with role-chained credentials (e.g. rpi5-master, whose IoT-certificate base credentials cap chained sessions at 1 hour).')
     }
     
     options {
-        lock(resource: "${params.RUNNER_LABEL}")
+        // Whole-pipeline hard timeout: scenario duration + 35 min buffer (incremental
+        // build ~2-5 min, viewer wait, consumer runs DURATION+120s, GetClip + verify).
+        // Guarantees the executor is always released even if any step hangs
+        // (GetClip, git, flock, viewer waits, ...).
+        //
+        // NOTE: the previous lock(resource: RUNNER_LABEL) was removed deliberately.
+        // Lock waiters block INSIDE an executor (agent is allocated before the lock),
+        // so one hung build can turn every cron tick into another occupied executor.
+        // Same-scenario concurrency is already prevented by the 'Skip if duplicate' stage, which
+        // exits in seconds instead of holding an executor.
+        timeout(time: params.DURATION_IN_SECONDS.toInteger() + 2100, unit: 'SECONDS')
+        // Skip the declarative per-stage automatic SCM checkout (matches storage_runner).
+        // Without this, every stage with an agent does a 'git checkout' into the node's
+        // DEFAULT workspace; with all viewer stages sharing one viewer node, an aborted
+        // checkout leaves a stale .git/index.lock that fails every subsequent build.
+        // Stages fetch what they need themselves (repo under $HOME, ws() workspaces).
+        skipDefaultCheckout()
     }
 
     environment {
@@ -550,13 +601,37 @@ pipeline {
     }
 
     stages {
+        stage('Skip if duplicate') {
+            steps {
+                script {
+                    // Dedup on the scenario identifier so distinct scenarios don't skip each other.
+                    // Fall back to RUNNER_LABEL if SCENARIO_LABEL is unset.
+                    def myLabel = params.SCENARIO_LABEL ?: params.RUNNER_LABEL
+                    def runningBuilds = Jenkins.instance.getItemByFullName(env.JOB_NAME).builds.findAll { b ->
+                        b.isBuilding() && b.number != currentBuild.number &&
+                        (b.getAction(hudson.model.ParametersAction)?.getParameter('SCENARIO_LABEL')?.value ?:
+                         b.getAction(hudson.model.ParametersAction)?.getParameter('RUNNER_LABEL')?.value) == myLabel
+                    }
+                    if (runningBuilds) {
+                        echo "Another ${myLabel} build is already running (#${runningBuilds[0].number}), skipping"
+                        currentBuild.result = 'NOT_BUILT'
+                        error("Duplicate skipped")
+                    }
+                }
+            }
+        }
+
         stage('Fetch STS credentials') {
             steps {
                 script {
                     // Mark workspace as in-use to prevent cron cleanup
                     sh "touch '${env.WORKSPACE}/.in_use'"
 
-                    def assumeRoleOutput = sh(script: 'aws sts assume-role --role-arn $AWS_KVS_STS_ROLE_ARN --role-session-name roleSessionName --duration-seconds 43200 --output json',
+                    // Role-chained credentials (e.g. the Raspberry Pi node's IoT-certificate
+                    // base credentials) are hard-capped at 3600s by STS; EC2 instance-profile
+                    // nodes can use the full 43200s.
+                    def stsDuration = params.STS_DURATION_SECONDS ?: '43200'
+                    def assumeRoleOutput = sh(script: "aws sts assume-role --role-arn \$AWS_KVS_STS_ROLE_ARN --role-session-name roleSessionName --duration-seconds ${stsDuration} --output json",
                                                 returnStdout: true).trim()
                     def assumeRoleJson = readJSON text: assumeRoleOutput
 
@@ -627,7 +702,7 @@ pipeline {
                 equals expected: true, actual: params.JS_STORAGE_VIEWER_JOIN
             }
             parallel {
-                stage('Continuous StorageMaster') {
+                stage('ViewerContinuousMaster') {
                     agent {
                         label params.MASTER_NODE_LABEL
                     }
@@ -663,8 +738,14 @@ pipeline {
                 // is watching, so master + consumer + viewer all exercise one session. Gated on
                 // VIDEO_VERIFY_ENABLED so plain viewer runs (no storage verification) are unaffected.
                 // Uses the same 156s window as the continuous master above.
-                stage('StorageConsumer') {
+                // NOTE: stage name must be unique across the whole pipeline — duplicate stage names
+                // break Jenkins' per-stage log attribution (logs show up under the wrong stage).
+                stage('ViewerStorageConsumer') {
                     when {
+                        // beforeAgent: evaluate the gate BEFORE allocating the consumer node.
+                        // Without it, declarative allocates the agent first, so a disabled
+                        // consumer still consumed an executor on CONSUMER_NODE_LABEL every run.
+                        beforeAgent true
                         equals expected: true, actual: params.VIDEO_VERIFY_ENABLED
                     }
                     agent {
@@ -691,7 +772,7 @@ pipeline {
                 equals expected: true, actual: params.JS_STORAGE_TWO_VIEWERS
             }
             parallel {
-                stage('Continuous StorageMaster') {
+                stage('TwoViewersContinuousMaster') {
                     agent {
                         label params.MASTER_NODE_LABEL
                     }
@@ -710,7 +791,7 @@ pipeline {
                         }
                     }
                 }
-                stage('StorageViewer1') {
+                stage('TwoViewersViewer1') {
                     agent {
                         label params.STORAGE_VIEWER_ONE_NODE_LABEL
                     }
@@ -723,7 +804,7 @@ pipeline {
                         }
                     }
                 }
-                stage('StorageViewer2') {
+                stage('TwoViewersViewer2') {
                     agent {
                         label params.STORAGE_VIEWER_TWO_NODE_LABEL
                     }
@@ -738,8 +819,9 @@ pipeline {
                 }
                 // Co-resident consumer (see single-viewer stage). Gated on VIDEO_VERIFY_ENABLED so
                 // master + 2 viewers + consumer all exercise the same continuous master session.
-                stage('StorageConsumer') {
+                stage('TwoViewersStorageConsumer') {
                     when {
+                        beforeAgent true
                         equals expected: true, actual: params.VIDEO_VERIFY_ENABLED
                     }
                     agent {
@@ -766,7 +848,7 @@ pipeline {
                 equals expected: true, actual: params.JS_STORAGE_THREE_VIEWERS
             }
             parallel {
-                stage('Continuous StorageMaster') {
+                stage('ThreeViewersContinuousMaster') {
                     agent {
                         label params.MASTER_NODE_LABEL
                     }
@@ -785,7 +867,7 @@ pipeline {
                         }
                     }
                 }
-                stage('StorageViewer1') {
+                stage('ThreeViewersViewer1') {
                     agent {
                         label params.STORAGE_VIEWER_ONE_NODE_LABEL
                     }
@@ -798,7 +880,7 @@ pipeline {
                         }
                     }
                 }
-                stage('StorageViewer2') {
+                stage('ThreeViewersViewer2') {
                     agent {
                         label params.STORAGE_VIEWER_TWO_NODE_LABEL
                     }
@@ -826,8 +908,9 @@ pipeline {
                 }
                 // Co-resident consumer (see single-viewer stage). Gated on VIDEO_VERIFY_ENABLED so
                 // master + 3 viewers + consumer all exercise the same continuous master session.
-                stage('StorageConsumer') {
+                stage('ThreeViewersStorageConsumer') {
                     when {
+                        beforeAgent true
                         equals expected: true, actual: params.VIDEO_VERIFY_ENABLED
                     }
                     agent {
@@ -938,6 +1021,7 @@ pipeline {
         stage('Unset credentials') {
             steps {
                 script {
+                    pushKeepAlive('CleanupComplete')
                     env.AWS_ACCESS_KEY_ID = ''
                     env.AWS_SECRET_ACCESS_KEY = ''
                     env.AWS_SESSION_TOKEN = ''
@@ -962,6 +1046,8 @@ pipeline {
 
                 if (currentBuild.result == 'ABORTED' || IS_ABORTED) {
                     echo "Build was aborted, skipping reschedule"
+                } else if (currentBuild.result == 'NOT_BUILT') {
+                    echo "Build was skipped as a duplicate, skipping reschedule"
                 } else if (params.RESCHEDULE) {
                     def rescheduleParams = [
                         string(name: 'AWS_KVS_LOG_LEVEL', value: params.AWS_KVS_LOG_LEVEL),
