@@ -171,6 +171,13 @@ typedef struct {
     UINT64 prevNackCount;
     UINT64 prevRetxBytesSent;
     UINT64 prevPliCount;
+    // Per-track RTP-level (outboundRtpStreamStats.sent.*) prev counters for packets/bytes-sent rates
+    UINT64 prevRtpVideoPacketsSent;
+    UINT64 prevRtpVideoBytesSent;
+    UINT64 prevRtpAudioPacketsSent;
+    UINT64 prevRtpAudioBytesSent;
+    UINT64 prevRtpVideoStatsTs;
+    UINT64 prevRtpAudioStatsTs;
     std::atomic<UINT64> videoFramesGenerated;
     UINT64 videoBytesGenerated;
     DOUBLE framesPercentageDiscarded;
