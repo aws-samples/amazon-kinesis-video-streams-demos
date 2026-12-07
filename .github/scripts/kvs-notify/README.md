@@ -7,7 +7,7 @@
 - `GITHUB_EVENT_NAME`: supplied by GitHub Actions.
 - `GITHUB_EVENT_PATH`: supplied by GitHub Actions and must name a regular file.
 - `TOPIC_ARN`: passed from the caller repository's `KVS_NOTIFY_TOPIC_ARN` environment secret.
-- Python 3.14: set up by the caller's `actions/setup-python` step, pinned to a full commit SHA, before AWS credentials are configured. The publisher uses only the standard library. Its tests pass on Python 3.9 through 3.14.
+- Python 3.14: set up by the caller's `actions/setup-python@v7` step before AWS credentials are configured. The publisher uses only the standard library. Its tests pass on Python 3.9 through 3.14.
 - AWS CLI: configured by the caller with GitHub OIDC before this program runs.
 
 ## Supported events
@@ -74,13 +74,13 @@ See GitHub's public documentation for [managing environments](https://docs.githu
 
 Callers intentionally check out the demos default branch (`master`). A reviewed publisher change therefore reaches every caller automatically on its next event, without per-repository reference updates. This makes the demos default branch a shared execution trust boundary with a larger blast radius than an immutable commit pin.
 
-The shared checkout must finish before AWS credentials are configured. The publisher then runs with the caller's temporary `sns:Publish` credentials. Because the job has `id-token: write`, every step in it can also request the job's OIDC token. That includes the publisher and the pinned GitHub actions. Any IAM role that trusts `repo:OWNER/REPOSITORY:environment:kvs-notify` is therefore reachable from the job. Keep that subject trusted only by the publisher role.
+The shared checkout must finish before AWS credentials are configured. The publisher then runs with the caller's temporary `sns:Publish` credentials. Because the job has `id-token: write`, every step in it can also request the job's OIDC token. That includes the publisher and the GitHub actions the job uses. Any IAM role that trusts `repo:OWNER/REPOSITORY:environment:kvs-notify` is therefore reachable from the job. Keep that subject trusted only by the publisher role.
 
 ## Security contract
 
 - Protect the demos default branch from force pushes and deletion.
 - Require review and CODEOWNERS approval for `.github/scripts/kvs-notify/**`, `.github/workflows/kvs-notify.yml` and `.github/CODEOWNERS`, with **Require review from Code Owners** turned on for the demos default branch.
-- Pin third-party actions to immutable full commit SHAs even though the shared publisher tracks the demos default branch.
+- Use the same major version tags in every caller: `actions/checkout@v6`, `actions/setup-python@v7` and `aws-actions/configure-aws-credentials@v6`. Do not add other actions to the job.
 - Keep the shared checkout before AWS credential configuration, scoped to this repository and directory, with persisted Git credentials disabled.
 - Keep the caller workflow on the caller repository's default branch and use its `kvs-notify` environment.
 - Never check out or execute pull request code under `pull_request_target`.
