@@ -51,6 +51,7 @@ class ViewerCanaryTest {
     this.joinSSCallTime = null;
     this.offerReceivedTime = null;
     this.answerSentTime = null;
+    this.joinSSToAnswerMetricPublished = false;
     this.firstIceCandidateReceivedTime = null;
     this.firstIceCandidateSentTime = null;
     this.allIceCandidatesGeneratedTime = null;
@@ -188,6 +189,7 @@ class ViewerCanaryTest {
       // Track when JoinStorageSessionAsViewer API is called
       if (text.includes('[VIEWER] Joining storage session as viewer')) {
         this.joinSSCallTime = Date.now();
+        this.joinSSToAnswerMetricPublished = false;
         log('JoinStorageSessionAsViewer call timestamp captured');
       }
 
@@ -292,7 +294,7 @@ class ViewerCanaryTest {
         // Calculate and publish JoinSSCallToAnswerSentTime — time from the
         // JoinStorageSessionAsViewer API call to the SDP answer being sent.
         // Viewer analog of the master's TimeToSendAnswer.
-        if (this.joinSSCallTime && this.answerSentTime) {
+        if (this.joinSSCallTime && this.answerSentTime && !this.joinSSToAnswerMetricPublished) {
           const joinSSToAnswerTime = this.answerSentTime - this.joinSSCallTime;
           log(`JoinSSCallToAnswerSentTime: ${joinSSToAnswerTime}ms`);
 
@@ -301,6 +303,7 @@ class ViewerCanaryTest {
             this.config.channelName,
             joinSSToAnswerTime
           );
+          this.joinSSToAnswerMetricPublished = true;
         }
       }
       
@@ -792,11 +795,18 @@ class ViewerCanaryTest {
         // the viewer is SENDING (e.g. AO/mixed-viewer audio). roundTripTime is the RR-based RTT.
         // Empty for video-only viewers (nothing sent), hence gated on roundTripTimeMeasurements.
         if (stat.type === 'remote-inbound-rtp') {
-          result.remoteInboundRtt = {
+          const candidate = {
             roundTripTime: (typeof stat.roundTripTime === 'number') ? stat.roundTripTime : null,
             roundTripTimeMeasurements: stat.roundTripTimeMeasurements || 0,
             kind: stat.kind,
           };
+          const current = result.remoteInboundRtt;
+          if (!current ||
+              candidate.roundTripTimeMeasurements > current.roundTripTimeMeasurements ||
+              (candidate.roundTripTimeMeasurements === current.roundTripTimeMeasurements &&
+               candidate.kind === 'audio' && current.kind !== 'audio')) {
+            result.remoteInboundRtt = candidate;
+          }
           return;
         }
         if (stat.type === 'candidate-pair' && stat.nominated) {
@@ -1118,11 +1128,11 @@ class ViewerCanaryTest {
     let prevRTCStats = null;
     let prevRTCStatsTime = null;
 
-    // Active-viewers-per-session heartbeat — push every 60 seconds.
+    // Active-viewers-per-session heartbeat — push every 60 seconds on a fixed schedule.
     // Emitted to a SHARED metric name (no per-viewer suffix) under the channel dimension, so a
     // CloudWatch SUM over a 1-minute period across all viewers of the session yields the count of
     // viewers still active that minute. Each active viewer contributes exactly 1 per minute.
-    let lastActiveViewerPush = Date.now();
+    let nextActiveViewerPush = Date.now() + 60000;
     const activeViewerInterval = 60000;
 
     // Track RTCStats snapshots for final packet loss calculation
@@ -1182,7 +1192,7 @@ class ViewerCanaryTest {
       // Shared metric name (NOT getMetricName — no per-viewer suffix) so that summing across all
       // viewers on this channel per minute gives the active viewer count. Contributes 1 while the
       // storage session is active, 0 otherwise (so a stalled viewer stops counting).
-      if (now - lastActiveViewerPush >= activeViewerInterval) {
+      if (now >= nextActiveViewerPush) {
         const activeContribution = frameStats.storageSessionActive ? 1.0 : 0.0;
         await CloudWatchMetrics.publishCountMetric(
           `ActiveViewersPerSession${this.metricSuffix}`,
@@ -1190,7 +1200,9 @@ class ViewerCanaryTest {
           activeContribution
         );
         log(`[Canary] ActiveViewersPerSession heartbeat: ${activeContribution} (channel=${this.config.channelName})`);
-        lastActiveViewerPush = now;
+        do {
+          nextActiveViewerPush += activeViewerInterval;
+        } while (nextActiveViewerPush <= now);
       }
 
       // Push periodic RTP metrics every 60 seconds

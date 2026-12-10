@@ -16,10 +16,13 @@ public final class CanaryConstants {
     // optimal.
     public static final long LIST_FRAGMENTS_INTERVAL = 20000;
 
-    // Period at which to emit the consumer connection heartbeat. [ms]
+    // Period at which to emit persistence availability from the continuity probe. [ms]
     public static final long CONNECTION_HEARTBEAT_INTERVAL = 60000; // 1 minute
 
-    // Metric emitted each interval the consumer can reach KVS and retrieve media
+    // Maximum wait for one paginated ListFragments probe. [seconds]
+    public static final long LIST_FRAGMENTS_TIMEOUT_SECONDS = 60;
+
+    // Metric emitted each interval the consumer can list persisted fragments
     // (1), or 0 when the connection fails / is closed abruptly.
     public static final String PERSISTENCE_STREAMING_AVAILABILITY_METRIC_NAME = "PersistenceStreamingAvailability";
 
