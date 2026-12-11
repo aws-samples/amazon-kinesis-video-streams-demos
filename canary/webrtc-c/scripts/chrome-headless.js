@@ -51,6 +51,7 @@ class ViewerCanaryTest {
     this.joinSSCallTime = null;
     this.offerReceivedTime = null;
     this.answerSentTime = null;
+    this.joinSSToAnswerMetricPublished = false;
     this.firstIceCandidateReceivedTime = null;
     this.firstIceCandidateSentTime = null;
     this.allIceCandidatesGeneratedTime = null;
@@ -188,6 +189,7 @@ class ViewerCanaryTest {
       // Track when JoinStorageSessionAsViewer API is called
       if (text.includes('[VIEWER] Joining storage session as viewer')) {
         this.joinSSCallTime = Date.now();
+        this.joinSSToAnswerMetricPublished = false;
         log('JoinStorageSessionAsViewer call timestamp captured');
       }
 
@@ -287,6 +289,21 @@ class ViewerCanaryTest {
             this.config.channelName,
             offerToAnswerTime
           );
+        }
+
+        // Calculate and publish JoinSSCallToAnswerSentTime — time from the
+        // JoinStorageSessionAsViewer API call to the SDP answer being sent.
+        // Viewer analog of the master's TimeToSendAnswer.
+        if (this.joinSSCallTime && this.answerSentTime && !this.joinSSToAnswerMetricPublished) {
+          const joinSSToAnswerTime = this.answerSentTime - this.joinSSCallTime;
+          log(`JoinSSCallToAnswerSentTime: ${joinSSToAnswerTime}ms`);
+
+          await CloudWatchMetrics.publishMsMetric(
+            this.getMetricName('JoinSSCallToAnswerSentTime'),
+            this.config.channelName,
+            joinSSToAnswerTime
+          );
+          this.joinSSToAnswerMetricPublished = true;
         }
       }
       
@@ -772,8 +789,26 @@ class ViewerCanaryTest {
       }
 
       const report = await pc.getStats();
-      const result = { video: null, audio: null, roundTripTime: null, selectedCandidatePair: null, outboundAudio: null, outboundVideo: null };
+      const result = { video: null, audio: null, roundTripTime: null, remoteInboundRtt: null, selectedCandidatePair: null, outboundAudio: null, outboundVideo: null };
       report.forEach(stat => {
+        // remote-inbound-rtp carries the RTCP Receiver Report the remote sends about the stream
+        // the viewer is SENDING (e.g. AO/mixed-viewer audio). roundTripTime is the RR-based RTT.
+        // Empty for video-only viewers (nothing sent), hence gated on roundTripTimeMeasurements.
+        if (stat.type === 'remote-inbound-rtp') {
+          const candidate = {
+            roundTripTime: (typeof stat.roundTripTime === 'number') ? stat.roundTripTime : null,
+            roundTripTimeMeasurements: stat.roundTripTimeMeasurements || 0,
+            kind: stat.kind,
+          };
+          const current = result.remoteInboundRtt;
+          if (!current ||
+              candidate.roundTripTimeMeasurements > current.roundTripTimeMeasurements ||
+              (candidate.roundTripTimeMeasurements === current.roundTripTimeMeasurements &&
+               candidate.kind === 'audio' && current.kind !== 'audio')) {
+            result.remoteInboundRtt = candidate;
+          }
+          return;
+        }
         if (stat.type === 'candidate-pair' && stat.nominated) {
           result.roundTripTime = stat.currentRoundTripTime || 0;
           // Find the local and remote candidate details
@@ -1093,6 +1128,13 @@ class ViewerCanaryTest {
     let prevRTCStats = null;
     let prevRTCStatsTime = null;
 
+    // Active-viewers-per-session heartbeat — push every 60 seconds on a fixed schedule.
+    // Emitted to a SHARED metric name (no per-viewer suffix) under the channel dimension, so a
+    // CloudWatch SUM over a 1-minute period across all viewers of the session yields the count of
+    // viewers still active that minute. Each active viewer contributes exactly 1 per minute.
+    let nextActiveViewerPush = Date.now() + 60000;
+    const activeViewerInterval = 60000;
+
     // Track RTCStats snapshots for final packet loss calculation
     this.firstRTCStats = null;
     this.lastRTCStats = null;
@@ -1144,6 +1186,23 @@ class ViewerCanaryTest {
           availability
         );
         lastAvailabilityPush = now;
+      }
+
+      // Push ActiveViewersPerSession heartbeat every 60 seconds.
+      // Shared metric name (NOT getMetricName — no per-viewer suffix) so that summing across all
+      // viewers on this channel per minute gives the active viewer count. Contributes 1 while the
+      // storage session is active, 0 otherwise (so a stalled viewer stops counting).
+      if (now >= nextActiveViewerPush) {
+        const activeContribution = frameStats.storageSessionActive ? 1.0 : 0.0;
+        await CloudWatchMetrics.publishCountMetric(
+          `ActiveViewersPerSession${this.metricSuffix}`,
+          this.config.channelName,
+          activeContribution
+        );
+        log(`[Canary] ActiveViewersPerSession heartbeat: ${activeContribution} (channel=${this.config.channelName})`);
+        do {
+          nextActiveViewerPush += activeViewerInterval;
+        } while (nextActiveViewerPush <= now);
       }
 
       // Push periodic RTP metrics every 60 seconds
@@ -1338,6 +1397,22 @@ class ViewerCanaryTest {
           this.getMetricName('RoundTripTime'),
           this.config.channelName,
           rttMs
+        );
+      }
+
+      // RR-based Round Trip Time (RTCP Receiver Report) — from remote-inbound-rtp. This reflects the
+      // RTT the remote reports about the stream the VIEWER sends, so it only populates for AO/mixed
+      // viewers that send audio; video-only viewers send nothing, so it's gated on having at least
+      // one RTT measurement to avoid emitting a misleading 0.
+      if (this.lastRTCStats.remoteInboundRtt &&
+          this.lastRTCStats.remoteInboundRtt.roundTripTimeMeasurements > 0 &&
+          this.lastRTCStats.remoteInboundRtt.roundTripTime !== null) {
+        const rtcpRttMs = this.lastRTCStats.remoteInboundRtt.roundTripTime * 1000;
+        log(`Rtcp Round Trip Time (RR-based): ${rtcpRttMs.toFixed(2)}ms`);
+        await CloudWatchMetrics.publishMsMetric(
+          this.getMetricName('RtcpRoundTripTime'),
+          this.config.channelName,
+          rtcpRttMs
         );
       }
 

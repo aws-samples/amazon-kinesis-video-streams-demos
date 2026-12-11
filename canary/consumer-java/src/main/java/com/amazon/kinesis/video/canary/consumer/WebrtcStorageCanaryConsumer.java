@@ -4,11 +4,15 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.ArrayList;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.lang.Exception;
 import java.text.MessageFormat;
 
@@ -74,8 +78,44 @@ public class WebrtcStorageCanaryConsumer {
     private static EnvironmentVariableCredentialsProvider mCredentialsProvider;
     private static AmazonKinesisVideo mAmazonKinesisVideo;
     private static AmazonCloudWatch mCwClient;
+    private static long mNextPersistenceAvailabilityPushTime;
+    private static volatile boolean mShuttingDown;
+
+    private static List<Fragment> getFragmentListWithTimeout(FutureTask<List<Fragment>> futureTask)
+            throws Exception {
+        try {
+            return futureTask.get(CanaryConstants.LIST_FRAGMENTS_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+            futureTask.cancel(true);
+            throw e;
+        }
+    }
+
+    private static void publishPersistenceStreamingAvailabilityIfDue(boolean available) {
+        if (mShuttingDown) {
+            return;
+        }
+
+        final long now = System.currentTimeMillis();
+        if (mNextPersistenceAvailabilityPushTime == 0 ||
+                now + CanaryConstants.LIST_FRAGMENTS_INTERVAL / 2 >= mNextPersistenceAvailabilityPushTime) {
+            publishMetricToCW(CanaryConstants.PERSISTENCE_STREAMING_AVAILABILITY_METRIC_NAME,
+                    available ? 1.0 : 0.0, StandardUnit.None);
+            if (mNextPersistenceAvailabilityPushTime == 0) {
+                mNextPersistenceAvailabilityPushTime = now + CanaryConstants.CONNECTION_HEARTBEAT_INTERVAL;
+            } else {
+                do {
+                    mNextPersistenceAvailabilityPushTime += CanaryConstants.CONNECTION_HEARTBEAT_INTERVAL;
+                } while (mNextPersistenceAvailabilityPushTime <= now);
+            }
+        }
+    }
 
     private static void calculateFragmentContinuityMetric(CanaryFragmentList fragmentList) {
+        if (mShuttingDown) {
+            return;
+        }
+        boolean persistenceAvailable = false;
         try {
             final GetDataEndpointRequest dataEndpointRequest = new GetDataEndpointRequest()
                     .withAPIName(APIName.LIST_FRAGMENTS).withStreamName(mStreamName);
@@ -90,7 +130,7 @@ public class WebrtcStorageCanaryConsumer {
             fragmentSelector.setFragmentSelectorType(FragmentSelectorType.SERVER_TIMESTAMP.toString());
             fragmentSelector.setTimestampRange(timestampRange);
 
-            Boolean newFragmentReceived = false;
+            boolean newFragmentReceived = false;
 
             // Try with resources to utilize AutoClosable implementation of
             // CanaryListFragmentWorker
@@ -100,21 +140,61 @@ public class WebrtcStorageCanaryConsumer {
                 Thread thread = new Thread(futureTask);
                 thread.start();
 
-                List<Fragment> newFragmentList = futureTask.get();
-                // NOTE: The below newFragmentReceived logic assumes that fragments are not
-                // expiring, so stream retention must be greater than canary run duration.
-                if (newFragmentList.size() > fragmentList.getFragmentList().size()) {
-                    newFragmentReceived = true;
+                final Set<String> previousFragmentNumbers = new HashSet<>();
+                for (Fragment fragment : fragmentList.getFragmentList()) {
+                    if (fragment.getFragmentNumber() != null) {
+                        previousFragmentNumbers.add(fragment.getFragmentNumber());
+                    }
                 }
 
-                fragmentList.setFragmentList(newFragmentList);
-                publishMetricToCW("FragmentReceived", newFragmentReceived ? 1.0 : 0.0, StandardUnit.None);
+                final Set<String> intervalFragmentNumbers = new HashSet<>();
+                final List<Fragment> newFragmentList = getFragmentListWithTimeout(futureTask);
+                final List<Fragment> intervalFragments = new ArrayList<>();
+                final List<Fragment> observedFragments = new ArrayList<>(fragmentList.getFragmentList());
+                persistenceAvailable = true;
 
-            } catch (Exception e) {
-                logger.error("Failed while calculating continuity metric, " + e);
+                // ListFragments ordering is not part of the API contract. Identify newly returned
+                // fragments by fragment number rather than assuming they are appended to the list.
+                // Keep a cumulative observed set for the run so an eventually-consistent response
+                // that temporarily omits a fragment cannot cause it to be counted again later.
+                for (Fragment fragment : newFragmentList) {
+                    final String fragmentNumber = fragment.getFragmentNumber();
+                    if ((fragmentNumber == null || !previousFragmentNumbers.contains(fragmentNumber)) &&
+                            (fragmentNumber == null || intervalFragmentNumbers.add(fragmentNumber))) {
+                        intervalFragments.add(fragment);
+                        observedFragments.add(fragment);
+                    }
+                }
+                newFragmentReceived = !intervalFragments.isEmpty();
+
+                // IngestionIncomingBitrateKbps: bitrate of fragments first returned during this
+                // interval: sum(bytes) * 8 / sum(media seconds) / 1000. Include a fragment only
+                // when both size and positive duration are available, so the numerator and
+                // denominator describe the same media.
+                long deltaBytes = 0;
+                long deltaMillis = 0;
+                for (Fragment fragment : intervalFragments) {
+                    if (fragment.getFragmentSizeInBytes() != null &&
+                            fragment.getFragmentLengthInMilliseconds() != null &&
+                            fragment.getFragmentLengthInMilliseconds() > 0) {
+                        deltaBytes += fragment.getFragmentSizeInBytes();
+                        deltaMillis += fragment.getFragmentLengthInMilliseconds();
+                    }
+                }
+                if (deltaMillis > 0) {
+                    double ingestionBitrateKbps = (deltaBytes * 8.0) / (deltaMillis / 1000.0) / 1000.0;
+                    publishMetricToCW("IngestionIncomingBitrateKbps", ingestionBitrateKbps, StandardUnit.None);
+                }
+
+                fragmentList.setFragmentList(observedFragments);
+                publishMetricToCW("FragmentReceived", newFragmentReceived ? 1.0 : 0.0, StandardUnit.None);
             }
         } catch (Exception e) {
-            logger.error("Failed while fetching attributes for CanaryListFragmentWorker, " + e);
+            logger.error("Failed while calculating fragment continuity metric, " + e);
+        } finally {
+            // Reuse the continuity probe instead of issuing a second ListFragments request.
+            // A successful round trip means persisted fragments are reachable this interval.
+            publishPersistenceStreamingAvailabilityIfDue(persistenceAvailable);
         }
     }
 
@@ -178,6 +258,7 @@ public class WebrtcStorageCanaryConsumer {
     }
 
     protected static void shutdownCanaryResources() {
+        mShuttingDown = true;
         mCwClient.shutdown();
         mAmazonKinesisVideo.shutdown();
     }
