@@ -72,27 +72,113 @@ def ocr_frame_number(frame_path):
 
 
 def get_video_duration(video_path):
-    """Get video duration in seconds using ffprobe."""
-    cmd = [
+    """Get video duration in seconds using ffprobe, remuxing once if needed."""
+    probe_cmd = [
         'ffprobe', '-v', 'error',
         '-show_entries', 'format=duration',
         '-of', 'default=noprint_wrappers=1:nokey=1',
-        video_path
+    ]
+    result = subprocess.run(probe_cmd + [video_path], capture_output=True, text=True)
+    if result.returncode == 0 and result.stdout.strip() != 'N/A':
+        try:
+            return float(result.stdout.strip())
+        except ValueError:
+            pass
+
+    fd, remuxed = tempfile.mkstemp(prefix='video-verify-remux-', suffix='.mkv')
+    os.close(fd)
+    try:
+        remux = subprocess.run(
+            ['ffmpeg', '-y', '-i', video_path, '-c', 'copy', remuxed],
+            capture_output=True, text=True)
+        if remux.returncode != 0:
+            return None
+        result = subprocess.run(probe_cmd + [remuxed], capture_output=True, text=True)
+        if result.returncode != 0:
+            return None
+        try:
+            return float(result.stdout.strip())
+        except ValueError:
+            return None
+    finally:
+        if os.path.exists(remuxed):
+            os.remove(remuxed)
+
+
+def get_video_frame_count(video_path):
+    """Return the decoded video-frame count, or None when ffprobe cannot read it."""
+    cmd = [
+        'ffprobe', '-v', 'error', '-select_streams', 'v:0',
+        '-count_frames', '-show_entries', 'stream=nb_read_frames',
+        '-of', 'default=noprint_wrappers=1:nokey=1', video_path
     ]
     result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0 or result.stdout.strip() == 'N/A':
-        remuxed = video_path + '.remuxed.mkv'
-        subprocess.run(['ffmpeg', '-y', '-i', video_path, '-c', 'copy', remuxed],
-                       capture_output=True, text=True)
-        result = subprocess.run(
-            ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-             '-of', 'default=noprint_wrappers=1:nokey=1', remuxed],
-            capture_output=True, text=True)
-        os.remove(remuxed)
+    if result.returncode != 0:
+        return None
     try:
-        return float(result.stdout.strip())
+        return int(result.stdout.strip())
     except ValueError:
         return None
+
+
+def validate_segment_sequence(segment_frame_numbers, segment_frame_counts=None,
+                              allowed_overlap_frames=FPS):
+    """Validate chronological source-frame coverage across recording segments.
+
+    A one-second overlap is tolerated because adjacent MediaRecorder segments can
+    include the same boundary keyframe. A segment shorter than one second may
+    contain no 1 FPS OCR sample; it is accepted but contributes no source range.
+    Larger overlap or regression would let duplicate media inflate the duration
+    and frame-count availability gates.
+    """
+    ranges = []
+    previous_end = None
+    for index, frame_numbers in enumerate(segment_frame_numbers):
+        if not frame_numbers:
+            frame_count = segment_frame_counts[index] if segment_frame_counts else None
+            if frame_count is not None and frame_count <= allowed_overlap_frames:
+                ranges.append((None, None))
+                continue
+            return False, ranges, f'segment {index + 1} has no OCR-readable frames'
+
+        if len(frame_numbers) < 6:
+            start = frame_numbers[0]
+            end = frame_numbers[-1]
+        else:
+            # Use the full first/last one-second windows, not their medians.
+            # Median boundaries would hide roughly one second at each side and
+            # could admit a two-second duplicate interval between segments.
+            start = min(frame_numbers[:3])
+            end = max(frame_numbers[-3:])
+        ranges.append((start, end))
+        if end < start:
+            return False, ranges, (
+                f'segment {index + 1} regresses from source frame {start} to {end}')
+        if previous_end is not None and start <= previous_end - allowed_overlap_frames:
+            overlap = previous_end - start + 1
+            return False, ranges, (
+                f'segment {index + 1} overlaps prior source coverage by '
+                f'approximately {overlap} frames')
+        previous_end = max(previous_end or end, end)
+    return True, ranges, None
+
+
+def count_unique_source_frames(segment_ranges):
+    """Count the union of OCR-observed source-frame ranges."""
+    intervals = [(start, end) for start, end in segment_ranges
+                 if start is not None and end is not None]
+    if not intervals:
+        return 0
+
+    total = 0
+    current_start, current_end = intervals[0]
+    for start, end in intervals[1:]:
+        if start > current_end + 1:
+            total += current_end - current_start + 1
+            current_start, current_end = start, end
+        else:
+            current_end = max(current_end, end)
+    return total + current_end - current_start + 1
 
 
 def build_reference_video(source_dir, output_path):
@@ -185,10 +271,11 @@ def main():
     parser = argparse.ArgumentParser(
         description='Verify received video against source frames for StorageAvailability')
     parser.add_argument('--recording', required=True, nargs='+',
-                        help='Path(s) to received video. A viewer session that reconnects '
-                             'produces one recording segment per connection; pass all of '
-                             'them and they are verified as one logical recording '
-                             '(durations and frame counts are summed before thresholds).')
+                        help='Path(s) to received video in chronological order. A viewer '
+                             'session that reconnects produces one recording segment per '
+                             'connection; all paths are required and are verified as one '
+                             'logical recording. OCR-derived unique source coverage prevents '
+                             'duplicate media from satisfying the duration or frame gates.')
     parser.add_argument('--source-frames', required=True, help='Path to H.264 source frames directory')
     parser.add_argument('--expected-duration', type=float, default=EXPECTED_DURATION,
                         help=f'Expected duration in seconds (default: {EXPECTED_DURATION})')
@@ -203,13 +290,23 @@ def main():
         builtins.print = functools.partial(builtins.print, file=sys.stderr)
 
     recordings = []
+    seen_recordings = set()
+    recording_errors = []
     for rec in args.recording:
-        if os.path.exists(rec):
-            recordings.append(rec)
+        normalized = os.path.realpath(rec)
+        if normalized in seen_recordings:
+            recording_errors.append(f"Recording supplied more than once: {rec}")
+            continue
+        seen_recordings.add(normalized)
+        if not os.path.isfile(rec):
+            recording_errors.append(f"Recording not found: {rec}")
+        elif os.path.getsize(rec) == 0:
+            recording_errors.append(f"Recording is empty: {rec}")
         else:
-            print(f"Recording not found (skipping): {rec}", file=sys.stderr)
-    if not recordings:
-        print("No recordings found", file=sys.stderr)
+            recordings.append(rec)
+    if recording_errors:
+        for error in recording_errors:
+            print(error, file=sys.stderr)
         sys.exit(1)
     if not os.path.isdir(args.source_frames):
         print(f"Source frames directory not found: {args.source_frames}", file=sys.stderr)
@@ -230,62 +327,81 @@ def main():
         # thresholds as a single uninterrupted recording.
         print("\n--- Phase 2: Duration and frame count ---")
         expected = args.expected_duration
-        clip_duration = None
+        clip_duration = 0.0
         clip_total_frames = 0
+        segment_frame_counts = []
         for rec in recordings:
             seg_duration = get_video_duration(rec)
-            if seg_duration is not None:
-                clip_duration = (clip_duration or 0.0) + seg_duration
-
-            fc_cmd = [
-                'ffprobe', '-v', 'error', '-select_streams', 'v:0',
-                '-count_frames', '-show_entries', 'stream=nb_read_frames',
-                '-of', 'default=noprint_wrappers=1:nokey=1', rec
-            ]
-            fc_result = subprocess.run(fc_cmd, capture_output=True, text=True)
-            try:
-                seg_frames = int(fc_result.stdout.strip())
-            except ValueError:
-                seg_frames = 0
+            seg_frames = get_video_frame_count(rec)
+            if seg_duration is None or seg_frames is None or seg_frames <= 0:
+                print(
+                    f"Unable to probe recording segment {rec}: "
+                    f"duration={seg_duration if seg_duration is not None else 'N/A'} "
+                    f"frames={seg_frames if seg_frames is not None else 'N/A'}",
+                    file=sys.stderr)
+                sys.exit(1)
+            clip_duration += seg_duration
             clip_total_frames += seg_frames
-            print(f"  segment {rec}: duration={seg_duration if seg_duration is not None else 'N/A'}s frames={seg_frames}")
+            segment_frame_counts.append(seg_frames)
+            print(f"  segment {rec}: duration={seg_duration}s frames={seg_frames}")
 
         print(f"Segments:           {len(recordings)}")
-        print(f"Clip duration:      {clip_duration:.2f}s" if clip_duration is not None else "Clip duration:      N/A")
+        print(f"Clip duration:      {clip_duration:.2f}s")
         print(f"Clip total frames:  {clip_total_frames}")
         print(f"Expected duration:  {expected:.2f}s")
 
-        # Phase 3: Extract 1fps from every segment into a combined frame list. Order
-        # across segments doesn't matter — OCR maps each frame back to its source
-        # frame number independently.
+        # Phase 3: Extract 1fps from every segment in caller-supplied order.
+        # The order is later checked against the source-frame counter so duplicate,
+        # overlapping, or regressing coverage cannot inflate availability.
         print("\n--- Phase 3: Extracting clip frames at 1 FPS ---")
         clip_frames = []
-        for idx, rec in enumerate(recordings):
-            clip_frames.extend(
-                extract_frames_1fps(rec, os.path.join(work_dir, f'clip-{idx}')))
+        for segment_index, rec in enumerate(recordings):
+            segment_frames = extract_frames_1fps(
+                rec, os.path.join(work_dir, f'clip-{segment_index}'))
+            clip_frames.extend((segment_index, frame) for frame in segment_frames)
         if not clip_frames:
             print("Failed to extract clip frames", file=sys.stderr)
             sys.exit(1)
 
-        # Phase 4: OCR all clip frames to get frame numbers
+        # Phase 4: OCR all clip frames to get frame numbers. Keep per-segment
+        # ranges to reject out-of-order or substantially overlapping source
+        # coverage, and compare each source frame only once.
         print(f"\n--- Phase 4: OCR {len(clip_frames)} clip frames ---")
-        clip_to_ref = []  # list of (clip_frame_path, ref_frame_number)
+        clip_to_ref = []  # list of (global second, clip frame path, reference frame number)
+        segment_frame_numbers = [[] for _ in recordings]
+        seen_frame_numbers = set()
+        duplicate_frame_numbers = 0
         ocr_failures = 0
-        for i, clip_frame in enumerate(clip_frames):
+        for i, (segment_index, clip_frame) in enumerate(clip_frames):
             frame_num = ocr_frame_number(clip_frame)
             if frame_num is None or frame_num < 1 or frame_num > TOTAL_SOURCE_FRAMES:
                 if i < 5 or args.verbose:
                     print(f"  [clip sec {i+1}] OCR: {frame_num} — skipping")
                 ocr_failures += 1
                 continue
-            clip_to_ref.append((clip_frame, frame_num))
+            segment_frame_numbers[segment_index].append(frame_num)
+            if frame_num in seen_frame_numbers:
+                duplicate_frame_numbers += 1
+            else:
+                seen_frame_numbers.add(frame_num)
+                clip_to_ref.append((i + 1, clip_frame, frame_num))
             if i < 5 or args.verbose:
                 print(f"  [clip sec {i+1}] frame #{frame_num}")
 
-        print(f"OCR complete: {len(clip_to_ref)} matched, {ocr_failures} failed")
+        sequence_ok, segment_ranges, sequence_error = validate_segment_sequence(
+            segment_frame_numbers, segment_frame_counts)
+        unique_source_frames = count_unique_source_frames(segment_ranges)
+        print(
+            f"OCR complete: {len(clip_to_ref)} unique matched, "
+            f"{duplicate_frame_numbers} duplicate, {ocr_failures} failed")
+        print(f"Segment source ranges: {segment_ranges}")
+        print(f"Unique source coverage: {unique_source_frames} frames "
+              f"({unique_source_frames / FPS:.2f}s)")
+        if not sequence_ok:
+            print(f"Segment coverage invalid: {sequence_error}", file=sys.stderr)
 
         # Phase 5: Extract only the needed reference frames
-        needed_frames = set(num for _, num in clip_to_ref)
+        needed_frames = set(num for _, _, num in clip_to_ref)
         print(f"\n--- Phase 5: Extracting {len(needed_frames)} reference frames ---")
         ref_frame_map = extract_specific_frames(
             ref_video, os.path.join(work_dir, 'ref'), needed_frames)
@@ -293,13 +409,12 @@ def main():
         # Phase 6: SSIM comparison
         print(f"\n--- Phase 6: SSIM comparison ---")
         scores = []
-        for i, (clip_frame, ref_num) in enumerate(clip_to_ref):
+        for clip_sec, clip_frame, ref_num in clip_to_ref:
             ref_path = ref_frame_map.get(ref_num)
             if not ref_path:
                 continue
             score = compute_ssim(clip_frame, ref_path)
             scores.append(score)
-            clip_sec = clip_frames.index(clip_frame) + 1
             if clip_sec <= 5 or score < 0.9 or args.verbose:
                 print(f"  [clip sec {clip_sec}] frame #{ref_num} -> SSIM={score:.4f}")
 
@@ -309,25 +424,37 @@ def main():
             print("No frames compared!", file=sys.stderr)
             result = {'storage_availability': 0, 'clip_duration': clip_duration,
                       'frames_compared': 0, 'ocr_failures': ocr_failures,
+                      'duplicate_ocr_frames': duplicate_frame_numbers,
+                      'segment_sequence_ok': sequence_ok,
+                      'segment_ranges': segment_ranges,
+                      'unique_source_frames': unique_source_frames,
                       'segments': len(recordings)}
         else:
             avg_ssim = sum(scores) / len(scores)
             max_ssim = max(scores)
             min_ssim = min(scores)
 
-            duration_ok = clip_duration is not None and clip_duration >= 120
+            unique_duration = unique_source_frames / FPS
+            duration_ok = clip_duration >= 120 and unique_duration >= 120
             max_ssim_ok = max_ssim > 0.99
             avg_ssim_ok = avg_ssim > 0.85
             min_ssim_ok = min_ssim > 0.03
-            frames_ok = clip_total_frames >= (TOTAL_SOURCE_FRAMES - DROPPED_FRAME_THRESHOLD)
-            available = 1 if (duration_ok and max_ssim_ok and avg_ssim_ok and min_ssim_ok and frames_ok) else 0
+            effective_frames = min(clip_total_frames, unique_source_frames)
+            frames_ok = effective_frames >= (TOTAL_SOURCE_FRAMES - DROPPED_FRAME_THRESHOLD)
+            available = 1 if (duration_ok and max_ssim_ok and avg_ssim_ok and
+                              min_ssim_ok and frames_ok and sequence_ok) else 0
 
-            print(f"Duration:           {clip_duration:.2f}s ({'PASS' if duration_ok else 'FAIL'} — threshold: >= 120s)")
+            print(f"Duration:           container={clip_duration:.2f}s, unique source={unique_duration:.2f}s "
+                  f"({'PASS' if duration_ok else 'FAIL'} — both must be >= 120s)")
             print(f"Max SSIM:           {max_ssim:.4f} ({'PASS' if max_ssim_ok else 'FAIL'} — threshold: > 0.99)")
             print(f"Avg SSIM:           {avg_ssim:.4f} ({'PASS' if avg_ssim_ok else 'FAIL'} — threshold: > 0.85)")
             print(f"Min SSIM:           {min_ssim:.4f} ({'PASS' if min_ssim_ok else 'FAIL'} — threshold: > 0.03)")
-            print(f"Clip frames:        {clip_total_frames} ({'PASS' if frames_ok else 'FAIL'} — threshold: >= {TOTAL_SOURCE_FRAMES - DROPPED_FRAME_THRESHOLD})")
+            print(f"Clip frames:        decoded={clip_total_frames}, unique/effective={effective_frames} "
+                  f"({'PASS' if frames_ok else 'FAIL'} — threshold: >= {TOTAL_SOURCE_FRAMES - DROPPED_FRAME_THRESHOLD})")
+            print(f"Segment sequence:   {'PASS' if sequence_ok else 'FAIL'}"
+                  + (f" — {sequence_error}" if sequence_error else ''))
             print(f"SSIM comparisons:   {len(scores)}")
+            print(f"Duplicate OCR:      {duplicate_frame_numbers}")
             print(f"OCR failures:       {ocr_failures}")
             print(f"Storage available:  {available}")
 
@@ -338,7 +465,12 @@ def main():
                 'min_ssim': round(min_ssim, 4),
                 'frames_compared': len(scores),
                 'ocr_failures': ocr_failures,
-                'clip_duration': round(clip_duration, 2) if clip_duration else None,
+                'duplicate_ocr_frames': duplicate_frame_numbers,
+                'segment_sequence_ok': sequence_ok,
+                'segment_ranges': segment_ranges,
+                'unique_source_frames': unique_source_frames,
+                'effective_frame_count': effective_frames,
+                'clip_duration': round(clip_duration, 2),
                 'expected_duration': round(expected, 2),
                 'segments': len(recordings),
             }
