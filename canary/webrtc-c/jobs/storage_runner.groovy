@@ -37,6 +37,18 @@ def pushKeepAlive(stageName) {
     }
 }
 
+def publishConsumerStorageAvailability(value, region, streamName, scenarioLabel) {
+    sh """
+        aws cloudwatch put-metric-data \
+            --namespace KinesisVideoSDKCanary \
+            --region '${region}' \
+            --metric-data \
+                'MetricName=ConsumerStorageAvailability,Value=${value},Unit=Count,Dimensions=[{Name=StorageWebRTCSDKCanaryStreamName,Value=${streamName}}]' \
+                'MetricName=ConsumerStorageAvailability,Value=${value},Unit=Count,Dimensions=[{Name=StorageWebRTCSDKCanaryLabel,Value=${scenarioLabel}}]'
+    """
+    echo "Pushed ConsumerStorageAvailability=${value} to stream and aggregate metric series"
+}
+
 // Signal flag: set to true when the storage master build is complete and the binary
 // is about to start streaming. Viewers poll this instead of sleeping a fixed duration.
 MASTER_READY = false
@@ -250,18 +262,24 @@ def runViewerSessions(viewerId = "", waitMinutes = 2, viewerCount = "1", stagger
                 ./canary/webrtc-c/scripts/prepare-storage-viewer.sh
             """
 
-            // Fake-microphone WAV for audio-sending viewers. Not in git: fetched from S3
-            // once into the node's persistent viewer cache (the per-build workspace is
-            // reaped hourly), skipped when already present. Only fatal when this viewer
-            // actually sends audio; chrome-headless.js ignores a missing file otherwise.
-            def viewerAudioFile = "${env.HOME}/JS-viewer-build/assets/audio-source.wav"
+            // The viewer's SSIM verifier needs the same H.264 frame set as the sender.
+            // Both it and the optional fake-microphone WAV live in the persistent viewer
+            // cache because per-build workspaces are reaped hourly.
+            def viewerAssetSet = params.STORAGE_ASSET_SET ?: 'h264SampleFrames'
+            def viewerAssetDir = "${env.HOME}/JS-viewer-build/assets"
+            def viewerSourceFrames = "${viewerAssetDir}/${viewerAssetSet}"
+            def viewerAudioFile = "${viewerAssetDir}/audio-source.wav"
             sh """
                 export CANARY_ASSET_BUCKET='${params.CANARY_ASSET_BUCKET ?: ''}'
                 export CANARY_ASSET_PREFIX='${params.CANARY_ASSET_PREFIX ?: ''}'
                 export CANARY_ASSET_REGION='${params.CANARY_ASSET_REGION ?: ''}'
                 export AWS_DEFAULT_REGION='${params.AWS_DEFAULT_REGION ?: 'us-west-2'}'
                 chmod +x ./canary/webrtc-c/scripts/fetch-asset-set.sh 2>/dev/null || true
-                if ! ./canary/webrtc-c/scripts/fetch-asset-set.sh audio-source.wav '${env.HOME}/JS-viewer-build/assets'; then
+                if ! ./canary/webrtc-c/scripts/fetch-asset-set.sh '${viewerAssetSet}' '${viewerAssetDir}'; then
+                    echo "ERROR: ${viewerAssetSet} is required for viewer video verification"
+                    exit 1
+                fi
+                if ! ./canary/webrtc-c/scripts/fetch-asset-set.sh audio-source.wav '${viewerAssetDir}'; then
                     if [ '${sendAudio}' = 'true' ]; then
                         echo "ERROR: audio-source.wav is required for an audio-sending viewer"
                         exit 1
@@ -324,9 +342,10 @@ def runViewerSessions(viewerId = "", waitMinutes = 2, viewerCount = "1", stagger
                         export METRIC_SUFFIX="${metricSuffixValue}"
                         export KEEP_RECORDING="${params.KEEP_RECORDING}"
                         export JS_PAGE_URL="${params.JS_BRANCH ?: 'master'}"
+                        export VIDEO_VERIFY_SOURCE_FRAMES="${viewerSourceFrames}"
                         export VIEWER_SEND_AUDIO="${sendAudio}"
                         export VIEWER_AUDIO_FILE="${viewerAudioFile}"
-                        
+
                         ./canary/webrtc-c/scripts/run-storage-viewer.sh
                     """,
                     returnStdout: true
@@ -511,6 +530,7 @@ def buildStorageCanary(isConsumer, params) {
         def clipExists = sh(script: "test -f '${clipPath}'", returnStatus: true) == 0
 
         if (clipExists) {
+            def availabilityPublished = false
             try {
                 echo "Running consumer-side video verification on GetClip MP4..."
                 def output = sh(
@@ -532,14 +552,9 @@ def buildStorageCanary(isConsumer, params) {
                 def results = readJSON text: output
                 def storageAvailability = results.storage_availability ?: 0
 
-                sh """
-                    aws cloudwatch put-metric-data \
-                        --namespace KinesisVideoSDKCanary \
-                        --region ${params.AWS_DEFAULT_REGION} \
-                        --metric-data \
-                            MetricName=ConsumerStorageAvailability,Value=${storageAvailability},Unit=Count,Dimensions="[{Name=StorageWebRTCSDKCanaryStreamName,Value=${streamName}},{Name=StorageWebRTCSDKCanaryLabel,Value=${scenarioLabel}}]"
-                """
-                echo "Pushed ConsumerStorageAvailability=${storageAvailability}"
+                publishConsumerStorageAvailability(
+                    storageAvailability, params.AWS_DEFAULT_REGION, streamName, scenarioLabel)
+                availabilityPublished = true
 
                 def avgSsim = results.avg_ssim ?: 0
                 def minSsim = results.min_ssim ?: 0
@@ -558,17 +573,15 @@ def buildStorageCanary(isConsumer, params) {
                 echo "GetClip MP4 preserved at: ${clipPath}"
             } catch (err) {
                 echo "Consumer video verification failed: ${err.getMessage()}"
+                if (!availabilityPublished) {
+                    publishConsumerStorageAvailability(
+                        0, params.AWS_DEFAULT_REGION, streamName, scenarioLabel)
+                }
             }
         } else {
             echo "No GetClip MP4 found at ${clipPath}, pushing ConsumerStorageAvailability=0"
-            sh """
-                aws cloudwatch put-metric-data \
-                    --namespace KinesisVideoSDKCanary \
-                    --region ${params.AWS_DEFAULT_REGION} \
-                    --metric-data \
-                        MetricName=ConsumerStorageAvailability,Value=0,Unit=Count,Dimensions="[{Name=StorageWebRTCSDKCanaryStreamName,Value=${streamName}},{Name=StorageWebRTCSDKCanaryLabel,Value=${scenarioLabel}}]"
-            """
-            echo "Pushed ConsumerStorageAvailability=0"
+            publishConsumerStorageAvailability(
+                0, params.AWS_DEFAULT_REGION, streamName, scenarioLabel)
         }
     }
 }
