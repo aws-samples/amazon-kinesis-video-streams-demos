@@ -15,6 +15,8 @@ disk-frame path (sendVideoPackets/sendAudioPackets):
 #include "../Include.h"
 
 static GstElement* senderPipeline = NULL;
+static const GstClockTime GST_BUS_POLL_INTERVAL = 250 * GST_MSECOND;
+static const UINT32 GST_SHUTDOWN_GRACE_POLLS = 20;
 
 // Shared first-frame metric block, identical to the one in
 // sendVideoPackets/sendAudioPackets (kvsWebRTCClientMaster.cpp).
@@ -61,8 +63,10 @@ static GstFlowReturn on_new_sample(GstElement* sink, gpointer data, UINT64 track
 
     CHK_ERR(pSampleConfiguration != NULL, STATUS_NULL_ARG, "NULL sample configuration");
     sample = gst_app_sink_pull_sample(GST_APP_SINK(sink));
+    CHK_ERR(sample != NULL, STATUS_NULL_ARG, "Failed to pull sample from appsink");
 
     buffer = gst_sample_get_buffer(sample);
+    CHK_ERR(buffer != NULL, STATUS_NULL_ARG, "Appsink sample contains no buffer");
     isDroppable = GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_CORRUPTED) || GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DECODE_ONLY) ||
         (GST_BUFFER_FLAGS(buffer) == GST_BUFFER_FLAG_DISCONT) ||
         (GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DISCONT) && GST_BUFFER_FLAG_IS_SET(buffer, GST_BUFFER_FLAG_DELTA_UNIT)) ||
@@ -77,9 +81,8 @@ static GstFlowReturn on_new_sample(GstElement* sink, gpointer data, UINT64 track
         // convert from segment timestamp to running time in live mode.
         segment = gst_sample_get_segment(sample);
         buf_pts = gst_segment_to_running_time(segment, GST_FORMAT_TIME, buffer->pts);
-        if (!GST_CLOCK_TIME_IS_VALID(buf_pts)) {
-            DLOGE("[KVS GStreamer Master] Frame contains invalid PTS dropping the frame");
-        }
+        CHK_ERR(GST_CLOCK_TIME_IS_VALID(buf_pts), STATUS_INVALID_OPERATION,
+                "[KVS GStreamer Master] Frame contains invalid running-time PTS; dropping the frame");
 
         if (!(gst_buffer_map(buffer, &info, GST_MAP_READ))) {
             DLOGE("[KVS GStreamer Master] on_new_sample(): Gst buffer mapping failed");
@@ -91,6 +94,8 @@ static GstFlowReturn on_new_sample(GstElement* sink, gpointer data, UINT64 track
         frame.version = FRAME_CURRENT_VERSION;
         frame.size = (UINT32) info.size;
         frame.frameData = (PBYTE) info.data;
+        frame.presentationTs = buf_pts / DEFAULT_TIME_UNIT_IN_NANOS;
+        frame.decodingTs = frame.presentationTs;
 
         MUTEX_LOCK(pSampleConfiguration->streamingSessionListReadLock);
         for (i = 0; i < pSampleConfiguration->streamingSessionCount; ++i) {
@@ -99,15 +104,8 @@ static GstFlowReturn on_new_sample(GstElement* sink, gpointer data, UINT64 track
 
             if (trackid == DEFAULT_AUDIO_TRACK_ID) {
                 pRtcRtpTransceiver = pSampleStreamingSession->pAudioRtcRtpTransceiver;
-                frame.presentationTs = pSampleStreamingSession->audioTimestamp;
-                frame.decodingTs = frame.presentationTs;
-                pSampleStreamingSession->audioTimestamp +=
-                    SAMPLE_AUDIO_FRAME_DURATION; // assume audio frame size is 20ms, which is default in opusenc
             } else {
                 pRtcRtpTransceiver = pSampleStreamingSession->pVideoRtcRtpTransceiver;
-                frame.presentationTs = pSampleStreamingSession->videoTimestamp;
-                frame.decodingTs = frame.presentationTs;
-                pSampleStreamingSession->videoTimestamp += SAMPLE_VIDEO_FRAME_DURATION; // assume video fps matches DEFAULT_FPS_VALUE
 
                 // Canary hook: count frames/bytes generated (feeds discarded/retransmitted percentages)
                 handleWriteFrameMetricIncrementation(pSampleStreamingSession, frame.size);
@@ -136,7 +134,7 @@ CleanUp:
         gst_sample_unref(sample);
     }
 
-    if (ATOMIC_LOAD_BOOL(&pSampleConfiguration->appTerminateFlag)) {
+    if (pSampleConfiguration != NULL && ATOMIC_LOAD_BOOL(&pSampleConfiguration->appTerminateFlag)) {
         ret = GST_FLOW_EOS;
     }
 
@@ -162,6 +160,8 @@ PVOID sendGstreamerAudioVideo(PVOID args)
     GError* gError = NULL;
     gchar* gDebug = NULL;
     GstStateChangeReturn stateChangeStatus = GST_STATE_CHANGE_SUCCESS;
+    BOOL redactPipelineDetails = FALSE, eosRequested = FALSE;
+    UINT32 shutdownPolls = 0;
     PSampleConfiguration pSampleConfiguration = (PSampleConfiguration) args;
     PCHAR pCustomPipeline;
     CHAR pipelineBuffer[GST_PIPELINE_MAX_CHAR_COUNT];
@@ -173,7 +173,8 @@ PVOID sendGstreamerAudioVideo(PVOID args)
     // CSI cameras want libcamerasrc, optionally with a hardware encoder).
     pCustomPipeline = GETENV(CANARY_GST_CUSTOM_PIPELINE_ENV_VAR);
     if (pCustomPipeline != NULL && pCustomPipeline[0] != '\0') {
-        DLOGI("[KVS GStreamer Master] Using custom pipeline from %s: %s", CANARY_GST_CUSTOM_PIPELINE_ENV_VAR, pCustomPipeline);
+        DLOGI("[KVS GStreamer Master] Using custom pipeline from %s (value redacted)", CANARY_GST_CUSTOM_PIPELINE_ENV_VAR);
+        redactPipelineDetails = TRUE;
         senderPipeline = gst_parse_launch(pCustomPipeline, &gError);
     } else {
         switch (pSampleConfiguration->srcType) {
@@ -206,6 +207,7 @@ PVOID sendGstreamerAudioVideo(PVOID args)
                 break;
             }
             case RTSP_SOURCE: {
+                redactPipelineDetails = TRUE;
                 UINT32 stringOutcome =
                     (UINT32) SNPRINTF(pipelineBuffer, GST_PIPELINE_MAX_CHAR_COUNT,
                                       "uridecodebin uri=%s name=src ! videoconvert ! "
@@ -228,7 +230,11 @@ PVOID sendGstreamerAudioVideo(PVOID args)
     // When the senderPipeline is non-null and gError is non-null at the same time, it means
     // GStreamer encountered a "recoverable parsing error".
     if (gError != NULL) {
-        DLOGE("[KVS GStreamer Master] Pipeline error: %s", gError->message);
+        if (redactPipelineDetails) {
+            DLOGE("[KVS GStreamer Master] Configured pipeline could not be parsed (details redacted)");
+        } else {
+            DLOGE("[KVS GStreamer Master] Pipeline error: %s", gError->message);
+        }
         g_clear_error(&gError);
         retStatus = STATUS_INVALID_OPERATION;
         goto CleanUp;
@@ -238,10 +244,8 @@ PVOID sendGstreamerAudioVideo(PVOID args)
     appsinkVideo = gst_bin_get_by_name(GST_BIN(senderPipeline), "appsink-video");
     appsinkAudio = gst_bin_get_by_name(GST_BIN(senderPipeline), "appsink-audio");
 
-    if (!(appsinkVideo != NULL || appsinkAudio != NULL)) {
-        DLOGE("[KVS GStreamer Master] sendGstreamerAudioVideo(): cant find appsink, operation returned status code: 0x%08x", STATUS_INTERNAL_ERROR);
-        goto CleanUp;
-    }
+    CHK_ERR(appsinkVideo != NULL || appsinkAudio != NULL, STATUS_INTERNAL_ERROR,
+            "[KVS GStreamer Master] Configured pipeline has no appsink-video or appsink-audio");
 
     if (appsinkVideo != NULL) {
         g_signal_connect(appsinkVideo, "new-sample", G_CALLBACK(on_new_sample_video), (gpointer) pSampleConfiguration);
@@ -253,9 +257,29 @@ PVOID sendGstreamerAudioVideo(PVOID args)
     DLOGD("[KVS GStreamer Master] State change null->playing returned status: %d", stateChangeStatus);
     CHK_ERR(stateChangeStatus != GST_STATE_CHANGE_FAILURE, STATUS_FORMAT_ERROR, "State change to PLAYING failed!");
 
-    /* block until error or EOS */
+    // Poll instead of waiting forever: a stalled camera/RTSP source may emit
+    // neither another sample nor EOS after the canary requests termination.
     bus = gst_element_get_bus(senderPipeline);
-    msg = gst_bus_timed_pop_filtered(bus, GST_CLOCK_TIME_NONE, (GstMessageType) (GST_MESSAGE_ERROR | GST_MESSAGE_EOS));
+    CHK_ERR(bus != NULL, STATUS_NULL_ARG, "[KVS GStreamer Master] Pipeline has no bus");
+    while (msg == NULL) {
+        msg = gst_bus_timed_pop_filtered(
+            bus, GST_BUS_POLL_INTERVAL, (GstMessageType) (GST_MESSAGE_ERROR | GST_MESSAGE_EOS));
+        if (msg != NULL) {
+            break;
+        }
+        if (ATOMIC_LOAD_BOOL(&pSampleConfiguration->appTerminateFlag)) {
+            if (!eosRequested) {
+                eosRequested = TRUE;
+                if (!gst_element_send_event(senderPipeline, gst_event_new_eos())) {
+                    DLOGW("[KVS GStreamer Master] Pipeline rejected EOS; forcing shutdown after grace period");
+                }
+            }
+            if (++shutdownPolls >= GST_SHUTDOWN_GRACE_POLLS) {
+                DLOGW("[KVS GStreamer Master] No EOS after shutdown grace period; forcing pipeline to NULL");
+                break;
+            }
+        }
+    }
 
 CleanUp:
     if (gError != NULL) {
@@ -268,14 +292,24 @@ CleanUp:
         switch (GST_MESSAGE_TYPE(msg)) {
             case GST_MESSAGE_ERROR:
                 gst_message_parse_error(msg, &gError, &gDebug);
-                DLOGE("[KVS GStreamer Master] Received error from GStreamer: %s", gError->message);
-                DLOGD("[KVS GStreamer Master] Received debug from GStreamer: %s", gDebug);
+                if (redactPipelineDetails) {
+                    DLOGE("[KVS GStreamer Master] Configured pipeline failed at runtime (details redacted)");
+                } else {
+                    DLOGE("[KVS GStreamer Master] Received error from GStreamer: %s", gError != NULL ? gError->message : "<unknown>");
+                    DLOGD("[KVS GStreamer Master] Received debug from GStreamer: %s", gDebug != NULL ? gDebug : "<none>");
+                }
+                retStatus = STATUS_INVALID_OPERATION;
                 g_clear_error(&gError);
                 g_free(gDebug);
                 gDebug = NULL;
                 break;
             case GST_MESSAGE_EOS:
-                DLOGI("[KVS GStreamer Master] Received GStreamer End-Of-Stream");
+                if (eosRequested || ATOMIC_LOAD_BOOL(&pSampleConfiguration->appTerminateFlag)) {
+                    DLOGI("[KVS GStreamer Master] Received requested GStreamer End-Of-Stream");
+                } else {
+                    DLOGE("[KVS GStreamer Master] Media source reached End-Of-Stream before canary shutdown");
+                    retStatus = STATUS_INVALID_OPERATION;
+                }
                 break;
             default:
                 DLOGE("[KVS GStreamer Master] Unhandled message type: %d", GST_MESSAGE_TYPE(msg));
@@ -293,6 +327,9 @@ CleanUp:
         stateChangeStatus = gst_element_set_state(senderPipeline, GST_STATE_NULL);
         if (stateChangeStatus == GST_STATE_CHANGE_FAILURE) {
             DLOGE("[KVS GStreamer Master] State change to NULL failed!");
+            if (STATUS_SUCCEEDED(retStatus)) {
+                retStatus = STATUS_INVALID_OPERATION;
+            }
         }
         gst_object_unref(senderPipeline);
         senderPipeline = NULL;
@@ -309,6 +346,12 @@ CleanUp:
     if (STATUS_SUCCEEDED(retStatus)) {
         DLOGI("[KVS GStreamer Master] Media sender thread exited gracefully");
     } else {
+        if (pSampleConfiguration != NULL) {
+            pSampleConfiguration->mediaSourceStatus = retStatus;
+            ATOMIC_STORE_BOOL(&pSampleConfiguration->appTerminateFlag, TRUE);
+            ATOMIC_STORE_BOOL(&pSampleConfiguration->interrupted, TRUE);
+            CVAR_BROADCAST(pSampleConfiguration->cvar);
+        }
         DLOGE("[KVS GStreamer Master] Media sender thread exited with status: 0x%08x", retStatus);
     }
 
@@ -337,11 +380,12 @@ STATUS gstParseSrcTypeFromEnv(PSampleConfiguration pSampleConfiguration)
         pRtspUri = GETENV(CANARY_RTSP_URI_ENV_VAR);
         CHK_ERR(pRtspUri != NULL && pRtspUri[0] != '\0', STATUS_INVALID_OPERATION,
                 "[KVS GStreamer Master] %s must be set when %s=rtspsrc", CANARY_RTSP_URI_ENV_VAR, CANARY_MEDIA_SOURCE_ENV_VAR);
-        DLOGI("[KVS GStreamer Master] Using RTSP source in GStreamer: %s", pRtspUri);
+        DLOGI("[KVS GStreamer Master] Using RTSP source in GStreamer (URI redacted)");
         pSampleConfiguration->srcType = RTSP_SOURCE;
         pSampleConfiguration->rtspUri = pRtspUri;
     } else {
-        DLOGI("[KVS GStreamer Master] Unrecognized %s value '%s'. Defaulting to device source", CANARY_MEDIA_SOURCE_ENV_VAR, pMediaSource);
+        CHK_ERR(FALSE, STATUS_INVALID_ARG,
+                "[KVS GStreamer Master] Unsupported %s value; expected testsrc, devicesrc, or rtspsrc", CANARY_MEDIA_SOURCE_ENV_VAR);
     }
 
 CleanUp:
