@@ -2,7 +2,7 @@ const puppeteer = require('puppeteer');
 const { CloudWatchClient } = require('@aws-sdk/client-cloudwatch');
 const { CloudWatchMetrics, CloudWatchLogger } = require('./cloudwatch');
 const fs = require('fs');
-const { execSync } = require('child_process');
+const { execFileSync } = require('child_process');
 const path = require('path');
 
 function log(message) {
@@ -105,7 +105,13 @@ class ViewerCanaryTest {
     // reconnect (new remote stream) needs a fresh recorder writing to a fresh segment
     // file — finished segments are collected here for verification at the end.
     this.recordingSegments = [];
+    this.recordingFinalizationFailed = false;
     this._chunkSinkExposed = false;
+    this.recordingOperation = Promise.resolve();
+    this.activeRecordingSegment = null;
+    this.recordingSegmentsById = new Map();
+    this.nextRecordingSegmentId = 1;
+    this.lastRecordedVideoTrackId = null;
     // framesReceived is re-armed (set false) on reconnect to restart recording;
     // these two track run-wide one-shot state independently of that re-arming.
     this.everReceivedFrames = false;
@@ -563,17 +569,14 @@ class ViewerCanaryTest {
         log(`Viewer reconnect attempt detected! Count: ${this.viewerReconnectCount}, total attempts: ${this.connectionAttempts}`);
 
         // The old MediaStream's tracks are dead, so the MediaRecorder bound to it has
-        // stopped (or is about to). Finalize the current segment and re-arm first-frame
-        // detection so the monitor loop restarts recording on the NEW stream — otherwise
-        // everything streamed after the reconnect goes unrecorded and verification
-        // falsely reports low availability.
-        if (this.isRecording) {
-          try {
-            await this.stopRecording(page);
-            log(`Recording segment finalized on reconnect (${this.recordingSegments.length} segment(s) so far)`);
-          } catch (err) {
-            log(`Failed to finalize recording segment on reconnect: ${err.message}`);
-          }
+        // stopped (or is about to). Finalize the current segment before re-arming
+        // first-frame detection. stopRecording is serialized with startRecording,
+        // so this also waits for a start that was already in flight.
+        try {
+          await this.stopRecording(page);
+          log(`Recording segment finalized on reconnect (${this.recordingSegments.length} segment(s) so far)`);
+        } catch (err) {
+          log(`Failed to finalize recording segment on reconnect: ${err.message}`);
         }
         this.framesReceived = false;
       }
@@ -753,15 +756,32 @@ class ViewerCanaryTest {
       const remoteViewElements = document.querySelectorAll('.remote-view');
       
       let hasActiveVideo = false;
+      let activeVideoTrackId = null;
+      let activeVideoStreamId = null;
+      let activeVideoTrackIds = [];
       let videoInfo = [];
       
       remoteViewElements.forEach((video) => {
-        if (video.srcObject && video.readyState >= 2) {
+        const videoTrack = video.srcObject?.getVideoTracks?.()
+          .find((track) => track.readyState === 'live');
+        const isActive = !!videoTrack && video.readyState >= 2 &&
+          video.videoWidth > 0 && video.videoHeight > 0;
+        if (isActive) {
+          activeVideoTrackIds.push(videoTrack.id);
+        }
+        if (isActive && !hasActiveVideo) {
           hasActiveVideo = true;
+          activeVideoTrackId = videoTrack.id;
+          activeVideoStreamId = video.srcObject.id;
+        }
+        if (video.srcObject) {
           videoInfo.push({
             videoWidth: video.videoWidth,
             videoHeight: video.videoHeight,
             readyState: video.readyState,
+            streamId: video.srcObject.id,
+            videoTrackId: videoTrack?.id || null,
+            videoTrackState: videoTrack?.readyState || null,
           });
         }
       });
@@ -781,6 +801,9 @@ class ViewerCanaryTest {
         signalingConnected,
         connectionState: signalingConnected ? 'connected' : 'disconnected',
         hasActiveVideo,
+        activeVideoTrackId,
+        activeVideoStreamId,
+        activeVideoTrackIds,
         remoteViewCount: remoteViewElements.length,
         videoInfo,
         timestamp: Date.now()
@@ -889,10 +912,15 @@ class ViewerCanaryTest {
     });
   }
 
-  async captureVideoFrame(page) {
-    return await page.evaluate(() => {
-      const remoteVideo = document.querySelector('.remote-view');
-      if (remoteVideo && remoteVideo.videoWidth > 0) {
+  async captureVideoFrame(page, expectedVideoTrackId = null) {
+    return await page.evaluate((trackId) => {
+      const remoteVideo = Array.from(document.querySelectorAll('.remote-view')).find((video) => {
+        const videoTrack = video.srcObject?.getVideoTracks?.()
+          .find((track) => track.readyState === 'live');
+        return videoTrack && (!trackId || videoTrack.id === trackId) &&
+          video.videoWidth > 0 && video.videoHeight > 0;
+      });
+      if (remoteVideo) {
         const canvas = document.createElement('canvas');
         canvas.width = remoteVideo.videoWidth;
         canvas.height = remoteVideo.videoHeight;
@@ -905,154 +933,271 @@ class ViewerCanaryTest {
         };
       }
       return null;
+    }, expectedVideoTrackId);
+  }
+
+  enqueueRecordingOperation(operation) {
+    const result = this.recordingOperation.then(operation);
+    // Keep the queue usable after a failed operation while returning the original
+    // rejection to the caller that owns that operation.
+    this.recordingOperation = result.catch(() => {});
+    return result;
+  }
+
+  async writeRecordingChunk(segmentId, bytes) {
+    const segment = this.recordingSegmentsById.get(segmentId);
+    if (!segment) {
+      throw new Error(`Recording segment ${segmentId} is no longer writable`);
+    }
+    await new Promise((resolve, reject) => {
+      segment.stream.write(Buffer.from(bytes), (error) => {
+        if (error) reject(error);
+        else resolve();
+      });
     });
   }
 
-  async startRecording(page) {
-    if (this.isRecording) return;
+  async closeRecordingStream(segment) {
+    if (!segment?.stream || segment.stream.destroyed) return;
+    await new Promise((resolve, reject) => {
+      const onError = (error) => {
+        segment.stream.off('error', onError);
+        reject(error);
+      };
+      segment.stream.once('error', onError);
+      segment.stream.end(() => {
+        segment.stream.off('error', onError);
+        resolve();
+      });
+    });
+  }
 
-    const recordingsDir = 'recordings';
-    if (!fs.existsSync(recordingsDir)) fs.mkdirSync(recordingsDir);
+  async discardRecordingSegment(segment) {
+    this.recordingSegmentsById.delete(segment.id);
+    if (this.activeRecordingSegment === segment) {
+      this.activeRecordingSegment = null;
+      this.recordingFilePath = null;
+      this.recordingWriteStream = null;
+      this.isRecording = false;
+    }
+    try {
+      await this.closeRecordingStream(segment);
+    } finally {
+      if (fs.existsSync(segment.path)) fs.unlinkSync(segment.path);
+    }
+  }
 
-    this.recordingFilePath = `${recordingsDir}/viewer-${Date.now()}.mp4`;
-    this.recordingWriteStream = fs.createWriteStream(this.recordingFilePath);
-    this.isRecording = true;
+  async startRecording(page, expectedVideoTrackId = null) {
+    return this.enqueueRecordingOperation(
+      () => this.startRecordingInternal(page, expectedVideoTrackId));
+  }
 
-    // Expose a Node function so the browser can stream video chunks to disk.
-    // Each chunk arrives as an array of byte values since Blobs can't cross the bridge.
-    // exposeFunction can only be called once per page, so guard for re-recording after
-    // a reconnect; the callback writes to whatever the CURRENT segment's stream is.
+  async startRecordingInternal(page, expectedVideoTrackId) {
+    if (this.isRecording) return true;
+
+    // exposeFunction can only be called once per page. The segment ID makes the
+    // sink immutable: a late chunk can never be redirected to a newer segment.
     if (!this._chunkSinkExposed) {
-      await page.exposeFunction('_saveVideoChunk', (bytes) => {
-        if (this.recordingWriteStream) {
-          this.recordingWriteStream.write(Buffer.from(bytes));
-        }
+      await page.exposeFunction('_saveVideoChunk', async (segmentId, bytes) => {
+        await this.writeRecordingChunk(segmentId, bytes);
       });
       this._chunkSinkExposed = true;
     }
 
-    const mimeType = await page.evaluate(() => {
-      const remoteVideo = document.querySelector('.remote-view');
-      if (!remoteVideo || !remoteVideo.srcObject) {
-        console.log('No remote video stream available for recording');
+    const recordingInfo = await page.evaluate((trackId) => {
+      const remoteVideo = Array.from(document.querySelectorAll('.remote-view')).find((video) => {
+        const videoTrack = video.srcObject?.getVideoTracks?.()
+          .find((track) => track.readyState === 'live');
+        return videoTrack && (!trackId || videoTrack.id === trackId) &&
+          video.videoWidth > 0 && video.videoHeight > 0;
+      });
+      if (!remoteVideo) {
+        console.log('No live remote video stream available for recording');
         return null;
       }
 
-      // Use MP4/H.264 as the primary format if supported, fall back to WebM/VP8.
-      // The ArrayBuffer-based data transfer ensures bytes are preserved correctly.
       const candidates = [
         'video/mp4; codecs=avc1',
         'video/mp4',
         'video/webm; codecs=vp8',
         'video/webm'
       ];
-      let selectedMime = null;
-      for (const mime of candidates) {
-        if (MediaRecorder.isTypeSupported(mime)) {
-          selectedMime = mime;
-          break;
-        }
-      }
-      if (!selectedMime) {
+      const mimeType = candidates.find((mime) => MediaRecorder.isTypeSupported(mime));
+      if (!mimeType) {
         console.log('No supported MIME type found for MediaRecorder');
         return null;
       }
 
-      const stream = remoteVideo.srcObject;
-      const recorder = new MediaRecorder(stream, { mimeType: selectedMime });
+      const videoTrack = remoteVideo.srcObject.getVideoTracks()
+        .find((track) => track.readyState === 'live');
+      return { mimeType, videoTrackId: videoTrack.id };
+    }, expectedVideoTrackId);
 
-      recorder.ondataavailable = async (event) => {
-        if (event.data && event.data.size > 0) {
-          // Convert Blob to ArrayBuffer, then to an array of numbers to cross the Puppeteer bridge
-          const arrayBuffer = await event.data.arrayBuffer();
-          const bytes = Array.from(new Uint8Array(arrayBuffer));
-          window._saveVideoChunk(bytes);
-        }
-      };
+    if (!recordingInfo) {
+      log('Failed to start recording — no supported MIME type or no live stream');
+      return false;
+    }
 
-      recorder.onstop = () => {
-        console.log('MediaRecorder stopped');
-      };
+    const recordingsDir = 'recordings';
+    if (!fs.existsSync(recordingsDir)) fs.mkdirSync(recordingsDir, { recursive: true });
 
-      // Store on window so we can stop it later
-      window._mediaRecorder = recorder;
-      // Record in 1-second chunks for incremental flushing
-      recorder.start(1000);
-      console.log(`MediaRecorder started with MIME type: ${selectedMime}`);
-      return selectedMime;
-    });
+    const segmentId = this.nextRecordingSegmentId++;
+    const extension = recordingInfo.mimeType.startsWith('video/webm') ? 'webm' : 'mp4';
+    const recordingPath = `${recordingsDir}/viewer-${Date.now()}-${segmentId}.${extension}`;
+    const segment = {
+      id: segmentId,
+      path: recordingPath,
+      stream: fs.createWriteStream(recordingPath),
+      videoTrackId: recordingInfo.videoTrackId,
+    };
+    this.recordingSegmentsById.set(segmentId, segment);
+    this.activeRecordingSegment = segment;
+    this.recordingFilePath = recordingPath;
+    this.recordingWriteStream = segment.stream;
 
-    if (mimeType) {
-      // Fix file extension if the actual MIME type doesn't match the default .mp4
-      if (mimeType.startsWith('video/webm')) {
-        const newPath = this.recordingFilePath.replace(/\.mp4$/, '.webm');
-        this.recordingWriteStream.close();
-        fs.renameSync(this.recordingFilePath, newPath);
-        this.recordingFilePath = newPath;
-        this.recordingWriteStream = fs.createWriteStream(this.recordingFilePath, { flags: 'a' });
+    try {
+      const started = await page.evaluate(({ mimeType, segmentId: id, videoTrackId }) => {
+        const remoteVideo = Array.from(document.querySelectorAll('.remote-view')).find((video) => {
+          const videoTrack = video.srcObject?.getVideoTracks?.()
+            .find((track) => track.readyState === 'live');
+          return videoTrack?.id === videoTrackId;
+        });
+        if (!remoteVideo) return false;
+
+        const recorder = new MediaRecorder(remoteVideo.srcObject, { mimeType });
+        recorder._chunkWriteChain = Promise.resolve();
+        recorder.ondataavailable = (event) => {
+          if (!event.data || event.data.size === 0) return;
+          // Update the chain synchronously so the stop event always sees the final
+          // dataavailable event, then convert and transfer the chunk in order.
+          recorder._chunkWriteChain = recorder._chunkWriteChain.then(async () => {
+            const arrayBuffer = await event.data.arrayBuffer();
+            const bytes = Array.from(new Uint8Array(arrayBuffer));
+            await window._saveVideoChunk(id, bytes);
+          });
+        };
+        recorder.onstop = () => console.log('MediaRecorder stopped');
+        window._mediaRecorder = recorder;
+        recorder.start(1000);
+        console.log(`MediaRecorder started with MIME type: ${mimeType}`);
+        return true;
+      }, {
+        mimeType: recordingInfo.mimeType,
+        segmentId,
+        videoTrackId: recordingInfo.videoTrackId,
+      });
+
+      if (!started) {
+        await this.discardRecordingSegment(segment);
+        log('Failed to start recording — the selected video track was replaced');
+        return false;
       }
-      log(`Recording started: ${this.recordingFilePath} (${mimeType})`);
-    } else {
-      log('Failed to start recording — no supported MIME type or no stream');
-      this.isRecording = false;
-      this.recordingWriteStream.close();
-      this.recordingWriteStream = null;
+
+      this.isRecording = true;
+      this.lastRecordedVideoTrackId = recordingInfo.videoTrackId;
+      log(`Recording started: ${recordingPath} (${recordingInfo.mimeType}, track=${recordingInfo.videoTrackId})`);
+      return true;
+    } catch (error) {
+      await this.discardRecordingSegment(segment);
+      throw error;
     }
   }
 
   async stopRecording(page) {
-    if (!this.isRecording) return;
-    // Flip the flag at entry so concurrent callers (e.g. a reconnect console event
-    // racing final cleanup) can't double-finalize the same segment.
+    try {
+      return await this.enqueueRecordingOperation(() => this.stopRecordingInternal(page));
+    } catch (error) {
+      this.recordingFinalizationFailed = true;
+      throw error;
+    }
+  }
+
+  async stopRecordingInternal(page) {
+    const segment = this.activeRecordingSegment;
+    if (!segment) return false;
     this.isRecording = false;
 
     try {
-      // Stop the MediaRecorder in the browser and wait for the final chunk
-      await page.evaluate(() => {
-        return new Promise((resolve) => {
-          if (window._mediaRecorder && window._mediaRecorder.state !== 'inactive') {
-            window._mediaRecorder.onstop = () => resolve();
-            window._mediaRecorder.stop();
-          } else {
-            resolve();
-          }
-        });
+      // The browser waits for the stop event and for every queued bridge write.
+      // Only then is it safe to close the Node stream and expose the segment to
+      // verification.
+      await page.evaluate(async () => {
+        const recorder = window._mediaRecorder;
+        if (!recorder) return;
+        if (recorder.state !== 'inactive') {
+          await new Promise((resolve) => {
+            recorder.addEventListener('stop', resolve, { once: true });
+            recorder.stop();
+          });
+        }
+        await recorder._chunkWriteChain;
+        window._mediaRecorder = null;
       });
-
-      // Give a moment for the last chunk to flush through the bridge
-      await new Promise(resolve => setTimeout(resolve, 500));
     } catch (error) {
-      log(`Error stopping MediaRecorder: ${error.message}`);
+      this.recordingFinalizationFailed = true;
+      log(`Error stopping MediaRecorder or draining chunks: ${error.message}`);
     }
 
-    if (this.recordingWriteStream) {
-      this.recordingWriteStream.end();
-      this.recordingWriteStream = null;
+    try {
+      await this.closeRecordingStream(segment);
+    } catch (error) {
+      this.recordingFinalizationFailed = true;
+      if (!segment.stream.destroyed) segment.stream.destroy();
+      log(`Error closing recording segment ${segment.id}: ${error.message}`);
+    } finally {
+      this.recordingSegmentsById.delete(segment.id);
+      if (this.activeRecordingSegment === segment) {
+        this.activeRecordingSegment = null;
+        this.recordingFilePath = null;
+        this.recordingWriteStream = null;
+      }
     }
-    if (this.recordingFilePath && !this.recordingSegments.includes(this.recordingFilePath)) {
-      this.recordingSegments.push(this.recordingFilePath);
+
+    const hasContent = fs.existsSync(segment.path) && fs.statSync(segment.path).size > 0;
+    if (hasContent) {
+      if (!this.recordingSegments.includes(segment.path)) {
+        this.recordingSegments.push(segment.path);
+      }
+      log(`Recording saved: ${segment.path}`);
+    } else {
+      if (fs.existsSync(segment.path)) fs.unlinkSync(segment.path);
+      log(`Recording segment ${segment.id} contained no data and was discarded`);
     }
-    log(`Recording saved: ${this.recordingFilePath}`);
+    return hasContent;
+  }
+
+  async publishViewerStorageUnavailable(reason) {
+    log(`${reason}, pushing ViewerStorageAvailability=0`);
+    await CloudWatchMetrics.publishCountMetric(
+      this.getMetricName('ViewerStorageAvailability'),
+      this.config.channelName,
+      0
+    );
   }
 
   async runVideoVerification() {
-    // A session with reconnects produces one recording segment per connection.
-    // All segments are handed to verify.py together and judged as one logical
-    // recording (verify.py sums durations/frame counts before applying the
-    // session-wide thresholds — a single segment alone would fail the
-    // duration/frame-count gates even if its content is perfect).
-    const candidates = [...this.recordingSegments];
-    if (this.recordingFilePath && !candidates.includes(this.recordingFilePath)) {
-      candidates.push(this.recordingFilePath);
+    // A recorder finalization error means at least one segment may be partial or
+    // omitted. Never let the remaining files produce a healthy session verdict.
+    if (this.recordingFinalizationFailed) {
+      await this.publishViewerStorageUnavailable(
+        'A recording segment failed to finalize completely');
+      for (const segment of this.recordingSegments) {
+        log(`Partial viewer recording preserved at: ${segment}`);
+      }
+      return;
     }
-    const existing = candidates.filter(p => p && fs.existsSync(p));
+
+    // Only finalized, non-empty segments enter the verifier. stopRecording waits
+    // for every browser-to-Node chunk write and for the file stream to finish
+    // before adding a path to this list.
+    const existing = this.recordingSegments.filter((recordingPath) =>
+      fs.existsSync(recordingPath) && fs.statSync(recordingPath).size > 0);
+    if (existing.length !== this.recordingSegments.length) {
+      await this.publishViewerStorageUnavailable('A finalized recording segment is missing or empty');
+      return;
+    }
     if (existing.length === 0) {
-      log('No recording available for video verification, pushing ViewerStorageAvailability=0');
-      await CloudWatchMetrics.publishCountMetric(
-        this.getMetricName('ViewerStorageAvailability'),
-        this.config.channelName,
-        0
-      );
+      await this.publishViewerStorageUnavailable('No recording available for video verification');
       return;
     }
     if (existing.length > 1) {
@@ -1061,74 +1206,89 @@ class ViewerCanaryTest {
 
     const scriptDir = path.dirname(process.argv[1] || __filename);
     const verifyScript = path.join(scriptDir, 'video-verification', 'verify.py');
-    const sourceFrames = path.join(scriptDir, '..', 'assets', 'h264SampleFrames');
+    const sourceFrames = process.env.VIDEO_VERIFY_SOURCE_FRAMES ||
+      path.join(scriptDir, '..', 'assets', 'h264SampleFrames');
 
     if (!fs.existsSync(verifyScript)) {
-      log('verify.py not found, skipping video verification');
+      await this.publishViewerStorageUnavailable('verify.py not found');
       return;
     }
 
-    try {
-      log('Running video verification...');
-      // Prefer the venv Python if available (PEP 668 blocks system-wide pip on modern Ubuntu)
-      const venvPython = path.join(process.env.HOME || '', '.venv', 'video-verify', 'bin', 'python3');
-      if (!fs.existsSync(venvPython)) {
-        log(`Video verification venv not found at ${venvPython} — run setup-storage-viewer.sh first`);
-        return;
-      }
-      const recordingArgs = existing.map(p => `"${p}"`).join(' ');
-      const cmd = `"${venvPython}" "${verifyScript}" --recording ${recordingArgs} --source-frames "${sourceFrames}" --json`;
-      const output = execSync(cmd, { encoding: 'utf-8', timeout: 600000 });
-      const results = JSON.parse(output.trim());
-
-      log(`Video verification results: availability=${results.storage_availability}, avg SSIM=${results.avg_ssim}, min SSIM=${results.min_ssim}, max SSIM=${results.max_ssim}, compared=${results.frames_compared}, segments=${results.segments}`);
-
-      await CloudWatchMetrics.publishCountMetric(
-        this.getMetricName('ViewerStorageAvailability'),
-        this.config.channelName,
-        results.storage_availability
-      );
-
-      if (results.avg_ssim !== undefined) {
-        await CloudWatchMetrics.publishPercentageMetric(
-          this.getMetricName('ViewerSSIMAvg'),
-          this.config.channelName,
-          results.avg_ssim * 100
-        );
-        await CloudWatchMetrics.publishPercentageMetric(
-          this.getMetricName('ViewerSSIMMin'),
-          this.config.channelName,
-          results.min_ssim * 100
-        );
-        await CloudWatchMetrics.publishPercentageMetric(
-          this.getMetricName('ViewerSSIMMax'),
-          this.config.channelName,
-          results.max_ssim * 100
-        );
-      }
-    } catch (error) {
-      log(`Video verification failed: ${error.message}`);
+    // Prefer the venv Python if available (PEP 668 blocks system-wide pip on modern Ubuntu).
+    const venvPython = path.join(process.env.HOME || '', '.venv', 'video-verify', 'bin', 'python3');
+    if (!fs.existsSync(venvPython)) {
+      await this.publishViewerStorageUnavailable(
+        `Video verification venv not found at ${venvPython} — run setup-storage-viewer.sh first`);
+      return;
     }
 
-    // Preserve recordings for manual verification
+    let results;
+    try {
+      log('Running video verification...');
+      const args = [
+        verifyScript,
+        '--recording',
+        ...existing,
+        '--source-frames',
+        sourceFrames,
+        '--json',
+      ];
+      const output = execFileSync(venvPython, args, {
+        encoding: 'utf-8',
+        timeout: 600000,
+      });
+      results = JSON.parse(output.trim());
+    } catch (error) {
+      await this.publishViewerStorageUnavailable(`Video verification failed: ${error.message}`);
+      return;
+    }
+
+    log(`Video verification results: availability=${results.storage_availability}, avg SSIM=${results.avg_ssim}, min SSIM=${results.min_ssim}, max SSIM=${results.max_ssim}, compared=${results.frames_compared}, segments=${results.segments}`);
+
+    await CloudWatchMetrics.publishCountMetric(
+      this.getMetricName('ViewerStorageAvailability'),
+      this.config.channelName,
+      results.storage_availability
+    );
+
+    if (results.avg_ssim !== undefined) {
+      await CloudWatchMetrics.publishPercentageMetric(
+        this.getMetricName('ViewerSSIMAvg'),
+        this.config.channelName,
+        results.avg_ssim * 100
+      );
+      await CloudWatchMetrics.publishPercentageMetric(
+        this.getMetricName('ViewerSSIMMin'),
+        this.config.channelName,
+        results.min_ssim * 100
+      );
+      await CloudWatchMetrics.publishPercentageMetric(
+        this.getMetricName('ViewerSSIMMax'),
+        this.config.channelName,
+        results.max_ssim * 100
+      );
+    }
+
     for (const segment of existing) {
       log(`Viewer recording preserved at: ${segment}`);
     }
   }
 
-  async handleVideoDetection(page) {
-    log('SUCCESS: Active video detected!');
+  async handleVideoDetection(page, videoTrackId) {
+    log(`SUCCESS: Active video detected (track=${videoTrackId})!`);
     
-    const frameData = await this.captureVideoFrame(page);
-    if (frameData) {
-      log(`First frame detected: ${frameData.width}x${frameData.height}`);
+    const frameData = await this.captureVideoFrame(page, videoTrackId);
+    if (!frameData) {
+      log(`Video track ${videoTrackId} was replaced before frame capture; retrying detection`);
+      return;
+    }
       
-      if (this.config.saveFrames) {
-        if (!fs.existsSync('frames')) fs.mkdirSync('frames');
-        const base64Data = frameData.dataURL.replace(/^data:image\/png;base64,/, '');
-        fs.writeFileSync(`frames/first-frame-${Date.now()}.png`, base64Data, 'base64');
-        log('First frame saved!');
-      }
+    log(`First frame detected: ${frameData.width}x${frameData.height}`);
+    if (this.config.saveFrames) {
+      if (!fs.existsSync('frames')) fs.mkdirSync('frames');
+      const base64Data = frameData.dataURL.replace(/^data:image\/png;base64,/, '');
+      fs.writeFileSync(`frames/first-frame-${Date.now()}.png`, base64Data, 'base64');
+      log('First frame saved!');
     }
     
     // This handler re-fires after a reconnect (framesReceived is re-armed) so that
@@ -1150,7 +1310,7 @@ class ViewerCanaryTest {
       if (this.joinSSCallTime) {
         const joinToFirstFrame = Date.now() - this.joinSSCallTime;
         log(`TimeToFirstFrame from Join API: ${joinToFirstFrame}ms`);
-        
+
         await CloudWatchMetrics.publishMsMetric(
           this.getMetricName('JoinSSToFirstFrame'),
           this.config.channelName,
@@ -1159,11 +1319,13 @@ class ViewerCanaryTest {
       }
     }
     
-    this.framesReceived = true;
     this.everReceivedFrames = true;
 
-    // Start recording the viewer's video stream
-    await this.startRecording(page);
+    // Start recording the exact live video track that triggered detection. If the
+    // SDK replaced it between detection and recorder creation, leave detection
+    // re-armed so the monitor loop can retry with the replacement track.
+    const recordingStarted = await this.startRecording(page, videoTrackId);
+    this.framesReceived = recordingStarted;
   }
 
   async monitorConnection(page) {
@@ -1204,8 +1366,10 @@ class ViewerCanaryTest {
     while (!this.testCompleted) {
       const frameStats = await this.getFrameStats(page);
       
-      if (frameStats.hasActiveVideo && !this.framesReceived) {
-        await this.handleVideoDetection(page);
+      const unrecordedVideoTrackId = (frameStats.activeVideoTrackIds || [])
+        .find((trackId) => trackId !== this.lastRecordedVideoTrackId);
+      if (unrecordedVideoTrackId && !this.framesReceived) {
+        await this.handleVideoDetection(page, unrecordedVideoTrackId);
       }
       
       if (!frameStats.viewerExists) {
@@ -1552,9 +1716,14 @@ async function runViewerCanary(config) {
     try {
       log(`Cleaning up viewer connection (${reason})...`);
       
-      // Stop recording before closing the viewer
-      if (test.isRecording && test.page) {
-        await test.stopRecording(test.page);
+      // Always enqueue a stop. This also waits for any reconnect-driven start/stop
+      // operation that is already in flight, even when isRecording is temporarily false.
+      if (test.page) {
+        try {
+          await test.stopRecording(test.page);
+        } catch (error) {
+          log(`Error finalizing viewer recording: ${error.message}`);
+        }
       }
 
       if (test.page) {
