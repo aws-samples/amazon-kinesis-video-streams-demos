@@ -1,6 +1,10 @@
 #include "Samples.h"
 #include "../Include.h"
 
+#ifdef ENABLE_GST_MEDIA_SOURCE
+#include "GstMedia.h"
+#endif
+
 
 extern PSampleConfiguration gSampleConfiguration;
 extern UINT32 gJoinSSTimeoutCount;
@@ -9,6 +13,7 @@ extern UINT32 gCMasterUnexpectedDisconnectionCount;
 INT32 main(INT32 argc, CHAR* argv[])
 {
     STATUS retStatus = STATUS_SUCCESS;
+    STATUS cleanupStatus = STATUS_SUCCESS;
     UINT32 frameSize;
     PSampleConfiguration pSampleConfiguration = NULL;
     PCHAR pChannelName;
@@ -51,9 +56,29 @@ INT32 main(INT32 argc, CHAR* argv[])
     remove((PCHAR)(std::string(FIRST_FRAME_TS_FILE_PATH) + pSampleConfiguration->fristFrameSentTSFileName).c_str());
     DLOGD("[Canary] Canary init time: %d [ms]", (GETTIME() / HUNDREDS_OF_NANOS_IN_A_MILLISECOND) - t1);
 
-    // Set the audio and video handlers
+    // Set the audio and video handlers. Default is the pre-encoded disk-frame
+    // path; CANARY_MEDIA_SOURCE selects a live GStreamer source instead
+    // (testsrc / devicesrc [physical camera] / rtspsrc) when the build was
+    // configured with -DENABLE_GST_MEDIA_SOURCE=ON.
     pSampleConfiguration->audioSource = sendAudioPackets;
     pSampleConfiguration->videoSource = sendVideoPackets;
+#ifdef ENABLE_GST_MEDIA_SOURCE
+    {
+        PCHAR pMediaSource = GETENV(CANARY_MEDIA_SOURCE_ENV_VAR);
+        if (pMediaSource != NULL && pMediaSource[0] != '\0' && STRCMP(pMediaSource, "disk") != 0) {
+            DLOGI("[KVS Master] GStreamer media source requested via %s", CANARY_MEDIA_SOURCE_ENV_VAR);
+            CHK_STATUS(useGstreamer(pSampleConfiguration));
+        }
+    }
+#else
+    {
+        PCHAR pMediaSource = GETENV("CANARY_MEDIA_SOURCE");
+        if (pMediaSource != NULL && pMediaSource[0] != '\0' && STRCMP(pMediaSource, "disk") != 0) {
+            CHK_ERR(FALSE, STATUS_INVALID_OPERATION,
+                    "[KVS Master] CANARY_MEDIA_SOURCE requests GStreamer, but this binary was built without GStreamer support");
+        }
+    }
+#endif
     pSampleConfiguration->receiveAudioVideoSource = sampleReceiveAudioVideoFrame;
 
     // Set sample to use storage mode
@@ -95,14 +120,17 @@ INT32 main(INT32 argc, CHAR* argv[])
         DLOGI("[KVS Master] Using asset set '%s' (from %s)", pAssetSet, CANARY_ASSET_SET_ENV_VAR);
     }
 
-    // Check if the samples are present
-    SNPRINTF(videoProbePath, MAX_PATH_LEN, "./assets/%s/frame-0001.h264", pAssetSet);
-    DLOGI("[KVS Master] Checking sample video frame availability at %s ....", videoProbePath);
-    CHK_STATUS(readFrameFromDisk(NULL, &frameSize, videoProbePath));
-    DLOGI("[KVS Master] Checked sample video frame availability....available");
+    // Check if the samples are present. Skipped when a GStreamer media source is
+    // active (videoSource != sendVideoPackets), since no disk assets are needed then.
+    if (pSampleConfiguration->videoSource == sendVideoPackets) {
+        SNPRINTF(videoProbePath, MAX_PATH_LEN, "./assets/%s/frame-0001.h264", pAssetSet);
+        DLOGI("[KVS Master] Checking sample video frame availability at %s ....", videoProbePath);
+        CHK_STATUS(readFrameFromDisk(NULL, &frameSize, videoProbePath));
+        DLOGI("[KVS Master] Checked sample video frame availability....available");
 
-    CHK_STATUS(readFrameFromDisk(NULL, &frameSize, "./assets/opusSampleFrames/sample-0001.opus"));
-    DLOGI("[KVS Master] Checked sample audio frame availability....available");
+        CHK_STATUS(readFrameFromDisk(NULL, &frameSize, "./assets/opusSampleFrames/sample-0001.opus"));
+        DLOGI("[KVS Master] Checked sample audio frame availability....available");
+    }
 
     // Initialize KVS WebRTC. This must be done before anything else, and must only be done once.
     CHK_STATUS(initKvsWebRtc());
@@ -121,6 +149,24 @@ INT32 main(INT32 argc, CHAR* argv[])
     DLOGI("[KVS Master] Streaming session terminated");
 
 CleanUp:
+
+    // Stop and join the media sender before publishing the final status. A
+    // shutdown-time GStreamer failure must be reflected in both ExitStatus and
+    // the process exit code.
+    if (pSampleConfiguration != NULL) {
+        ATOMIC_STORE_BOOL(&pSampleConfiguration->appTerminateFlag, TRUE);
+        CVAR_BROADCAST(pSampleConfiguration->cvar);
+        if (pSampleConfiguration->mediaSenderTid != INVALID_TID_VALUE) {
+            cleanupStatus = THREAD_JOIN(pSampleConfiguration->mediaSenderTid, NULL);
+            if (STATUS_FAILED(cleanupStatus) && STATUS_SUCCEEDED(retStatus)) {
+                retStatus = cleanupStatus;
+            }
+        }
+        cleanupStatus = pSampleConfiguration->mediaSourceStatus.load();
+        if (STATUS_FAILED(cleanupStatus) && STATUS_SUCCEEDED(retStatus)) {
+            retStatus = cleanupStatus;
+        }
+    }
 
     if (retStatus != STATUS_SUCCESS) {
         DLOGE("[KVS Master] Terminated with status code 0x%08x", retStatus);
@@ -157,20 +203,20 @@ CleanUp:
 
     DLOGI("[KVS Master] Cleaning up....");
     if (pSampleConfiguration != NULL) {
-        // Kick of the termination sequence
-        ATOMIC_STORE_BOOL(&pSampleConfiguration->appTerminateFlag, TRUE);
-
-        if (pSampleConfiguration->mediaSenderTid != INVALID_TID_VALUE) {
-            THREAD_JOIN(pSampleConfiguration->mediaSenderTid, NULL);
-        }
-        retStatus = freeSignalingClient(&pSampleConfiguration->signalingClientHandle);
-        if (retStatus != STATUS_SUCCESS) {
-            DLOGE("[KVS Master] freeSignalingClient(): operation returned status code: 0x%08x", retStatus);
+        cleanupStatus = freeSignalingClient(&pSampleConfiguration->signalingClientHandle);
+        if (STATUS_FAILED(cleanupStatus)) {
+            DLOGE("[KVS Master] freeSignalingClient(): operation returned status code: 0x%08x", cleanupStatus);
+            if (STATUS_SUCCEEDED(retStatus)) {
+                retStatus = cleanupStatus;
+            }
         }
 
-        retStatus = freeSampleConfiguration(&pSampleConfiguration);
-        if (retStatus != STATUS_SUCCESS) {
-            DLOGE("[KVS Master] freeSampleConfiguration(): operation returned status code: 0x%08x", retStatus);
+        cleanupStatus = freeSampleConfiguration(&pSampleConfiguration);
+        if (STATUS_FAILED(cleanupStatus)) {
+            DLOGE("[KVS Master] freeSampleConfiguration(): operation returned status code: 0x%08x", cleanupStatus);
+            if (STATUS_SUCCEEDED(retStatus)) {
+                retStatus = cleanupStatus;
+            }
         }
     }
     DLOGI("[KVS Master] Cleanup done");
@@ -201,29 +247,6 @@ CleanUp:
     }
 
     return retStatus;
-}
-
-// Save first-frame-sent time to file for consumer-end access.
-VOID writeFirstFrameSentTimeToFile(PCHAR fileName){
-    DLOGI("[Canary] Writing to {} file", fileName);
-    UINT64 currentTimeMilliS =  GETTIME() / HUNDREDS_OF_NANOS_IN_A_MILLISECOND;
-    CHAR cuurrentTimeChars[MAX_UINT64_DIGIT_COUNT + 1]; // +1 accounts for null terminator
-    UINT64 writeSize = SPRINTF(cuurrentTimeChars, "%llu", currentTimeMilliS);
-    writeFile((PCHAR) fileName, false, false, static_cast<PBYTE>(static_cast<PVOID>(cuurrentTimeChars)), writeSize);
-}
-
-VOID calculateDisconnectToFrameSentTime(PSampleConfiguration pSampleConfiguration)
-{
-    UINT64 disconnectTime = pSampleConfiguration->storageDisconnectedTime.load();
-    if (disconnectTime != 0){
-        DOUBLE storageDisconnectToFrameSentTime = (DOUBLE) (GETTIME() - disconnectTime) / HUNDREDS_OF_NANOS_IN_A_MILLISECOND;
-        Canary::Cloudwatch::getInstance().monitoring.pushStorageDisconnectToFrameSentTime(storageDisconnectToFrameSentTime,
-                                                                        Aws::CloudWatch::Model::StandardUnit::Milliseconds);
-        DLOGI("[Canary] Setting storageDisconnectedTime to zero (not set)");
-        pSampleConfiguration->storageDisconnectedTime = 0;
-    } else {
-        DLOGI("[Canary] Not sending storageDisconnectToFrameSentTime metric, storageDisconnectedTime is zero (not set)");
-    }
 }
 
 PVOID sendVideoPackets(PVOID args)

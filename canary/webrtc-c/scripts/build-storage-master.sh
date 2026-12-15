@@ -136,7 +136,45 @@ sync_build_assets() {
 }
 
 # ---------------------------------------------------------------------------
-# 4. Check if rebuild is needed
+# 4. Derive GStreamer support from the runtime media source. Reject unknown
+#    values so a typo cannot silently capture local camera/microphone devices.
+#    ENABLE_GST_MEDIA_SOURCE, if set explicitly to ON/OFF, overrides only the
+#    build decision; the runtime source value must still be valid.
+# ---------------------------------------------------------------------------
+MEDIA_SOURCE="${CANARY_MEDIA_SOURCE:-disk}"
+case "$MEDIA_SOURCE" in
+    ""|disk)
+        MEDIA_SOURCE=disk
+        DERIVED_GST_MEDIA_SOURCE=OFF
+        ;;
+    testsrc|devicesrc|rtspsrc)
+        DERIVED_GST_MEDIA_SOURCE=ON
+        ;;
+    *)
+        echo "ERROR: unsupported CANARY_MEDIA_SOURCE; expected disk, testsrc, devicesrc, or rtspsrc" >&2
+        flock -u 9
+        exit 2
+        ;;
+esac
+
+if [ -z "${ENABLE_GST_MEDIA_SOURCE:-}" ]; then
+    ENABLE_GST_MEDIA_SOURCE="$DERIVED_GST_MEDIA_SOURCE"
+else
+    case "$ENABLE_GST_MEDIA_SOURCE" in
+        ON|OFF) ;;
+        *)
+            echo "ERROR: ENABLE_GST_MEDIA_SOURCE must be ON or OFF" >&2
+            flock -u 9
+            exit 2
+            ;;
+    esac
+fi
+echo "GStreamer media source: ${ENABLE_GST_MEDIA_SOURCE} (CANARY_MEDIA_SOURCE='${MEDIA_SOURCE}')"
+CURRENT_BUILD_FLAGS="gst=${ENABLE_GST_MEDIA_SOURCE}"
+BUILD_FLAGS_FILE="${BUILD_HOME}/.build-flags"
+
+# ---------------------------------------------------------------------------
+# 5. Check if rebuild is needed
 # ---------------------------------------------------------------------------
 CACHED_COMMIT=$(cat "$COMMIT_FILE" 2>/dev/null || echo "")
 CACHED_WEBRTC_VERSION=$(cat "$WEBRTC_VERSION_FILE" 2>/dev/null || echo "")
@@ -155,6 +193,9 @@ elif [ "$CURRENT_COMMIT" != "$CACHED_COMMIT" ]; then
 elif [ "$CURRENT_WEBRTC_VERSION" != "$CACHED_WEBRTC_VERSION" ]; then
     echo "webrtc-c version changed ($CACHED_WEBRTC_VERSION -> $CURRENT_WEBRTC_VERSION), rebuild needed"
     NEED_REBUILD=true
+elif [ "$CURRENT_BUILD_FLAGS" != "$(cat "$BUILD_FLAGS_FILE" 2>/dev/null || echo "")" ]; then
+    echo "Build flags changed ($(cat "$BUILD_FLAGS_FILE" 2>/dev/null || echo "<none>") -> $CURRENT_BUILD_FLAGS), rebuild needed"
+    NEED_REBUILD=true
 else
     echo "No changes detected, skipping build"
     sync_build_assets
@@ -166,12 +207,14 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 5. Build (clean rebuild to avoid stale CMake cache / FetchContent artifacts)
+# 6. Build (clean rebuild to avoid stale CMake cache / FetchContent artifacts)
 # ---------------------------------------------------------------------------
 BUILD_LOG="${LOGS_DIR}/build-$(date +%s).log"
 echo "Building... (log: $BUILD_LOG)"
 
 CMAKE_FLAGS="-DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=${BUILD_DIR}"
+# GStreamer media source, derived above from CANARY_MEDIA_SOURCE.
+CMAKE_FLAGS="$CMAKE_FLAGS -DENABLE_GST_MEDIA_SOURCE=${ENABLE_GST_MEDIA_SOURCE}"
 if [ "$TLS_BACKEND" = "mbedtls" ]; then
     CMAKE_FLAGS="$CMAKE_FLAGS -DCANARY_USE_OPENSSL=OFF -DCANARY_USE_MBEDTLS=ON"
 fi
@@ -179,13 +222,9 @@ fi
 rm -rf "$BUILD_DIR"
 mkdir -p "$BUILD_DIR"
 
-# Build only the storage master target. The canary signaling/webrtc
-# executables are not used by the storage scenario, and building them
-# pulls in symbols (writeFirstFrameSentTimeToFile,
-# calculateDisconnectToFrameSentTime) that are only defined in the storage
-# sample source, so a full `make` fails at link time on those two targets
-# even though kvsWebrtcStorageSample links fine. Restrict the build to the
-# one target we run.
+# Build only the storage sender target. The signaling and peer-to-peer canary
+# executables are not used by this job, so compiling them only adds build time.
+# Restrict the build to the binary the pipeline runs.
 (
     cd "$BUILD_DIR"
     cmake "$REPO_DIR/canary/webrtc-c" $CMAKE_FLAGS
@@ -203,7 +242,7 @@ if [ $BUILD_EXIT -ne 0 ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 5b. Post-build smoke test: a build can "succeed" yet produce corrupt
+# 6b. Post-build smoke test: a build can "succeed" yet produce corrupt
 #     artifacts (observed once: garbage pages inside libusrsctp.a made
 #     initKvsWebRtc die with SIGILL, and the stamp cache then reused the
 #     poisoned binary on every run). Launch the binary with dummy creds:
@@ -236,10 +275,11 @@ fi
 echo "Smoke test passed (exit $SMOKE_RC)"
 
 # ---------------------------------------------------------------------------
-# 6. Update stamps
+# 7. Update stamps
 # ---------------------------------------------------------------------------
 echo "$CURRENT_COMMIT" > "$COMMIT_FILE"
 echo "$CURRENT_WEBRTC_VERSION" > "$WEBRTC_VERSION_FILE"
+echo "$CURRENT_BUILD_FLAGS" > "$BUILD_FLAGS_FILE"
 
 # Pin the fresh artifacts and stamps to disk immediately. Without this, a
 # power loss during the kernel writeback window leaves "valid" stamps

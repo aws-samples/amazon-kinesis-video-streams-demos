@@ -75,6 +75,31 @@ VOID onDataChannel(UINT64 customData, PRtcDataChannel pRtcDataChannel)
 
 /******************************* CANARY FUNCTIONS *******************************/
 
+// Save first-frame-sent time to file for consumer-end access.
+VOID writeFirstFrameSentTimeToFile(PCHAR fileName)
+{
+    DLOGI("[Canary] Writing to %s file", fileName);
+    UINT64 currentTimeMilliS = GETTIME() / HUNDREDS_OF_NANOS_IN_A_MILLISECOND;
+    CHAR currentTimeChars[MAX_UINT64_DIGIT_COUNT + 1];
+    UINT64 writeSize = SPRINTF(currentTimeChars, "%llu", currentTimeMilliS);
+    writeFile(fileName, FALSE, FALSE, (PBYTE) currentTimeChars, writeSize);
+}
+
+VOID calculateDisconnectToFrameSentTime(PSampleConfiguration pSampleConfiguration)
+{
+    UINT64 disconnectTime = pSampleConfiguration->storageDisconnectedTime.load();
+    if (disconnectTime != 0) {
+        DOUBLE storageDisconnectToFrameSentTime =
+            (DOUBLE) (GETTIME() - disconnectTime) / HUNDREDS_OF_NANOS_IN_A_MILLISECOND;
+        Canary::Cloudwatch::getInstance().monitoring.pushStorageDisconnectToFrameSentTime(
+            storageDisconnectToFrameSentTime, Aws::CloudWatch::Model::StandardUnit::Milliseconds);
+        DLOGI("[Canary] Setting storageDisconnectedTime to zero (not set)");
+        pSampleConfiguration->storageDisconnectedTime = 0;
+    } else {
+        DLOGI("[Canary] Not sending storageDisconnectToFrameSentTime metric, storageDisconnectedTime is zero (not set)");
+    }
+}
+
 STATUS populateOutgoingRtpMetricsContext(PSampleStreamingSession pSampleStreamingSession)
 {
     DLOGD("[Canary] populateOutgoingRtpMetricsContext(...) invoked");
@@ -1385,6 +1410,7 @@ STATUS createSampleConfiguration(PCHAR channelName, SIGNALING_CHANNEL_ROLE_TYPE 
     pSampleConfiguration->audioSenderTid = INVALID_TID_VALUE;
     pSampleConfiguration->videoSenderTid = INVALID_TID_VALUE;
     pSampleConfiguration->mediaStartTime = 0;
+    pSampleConfiguration->mediaSourceStatus = STATUS_SUCCESS;
     pSampleConfiguration->signalingClientHandle = INVALID_SIGNALING_CLIENT_HANDLE_VALUE;
     pSampleConfiguration->sampleConfigurationObjLock = MUTEX_CREATE(TRUE);
     pSampleConfiguration->cvar = CVAR_CREATE();
