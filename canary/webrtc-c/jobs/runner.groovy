@@ -40,6 +40,7 @@ def buildWebRTCProject(useMbedTLS, thing_prefix) {
     checkout([$class: 'GitSCM', branches: [[name: params.GIT_HASH ]],
               userRemoteConfigs: [[url: params.GIT_URL]]])
 
+    // cert_setup.sh runs with AWS_PROFILE=default: it uses the node's default AWS profile, as before, not the STS credentials exported in this build.
     def configureCmd = "cmake .. -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=\"\$PWD\" -DKVS_WEBRTC_C_REF='${webrtcRef()}' ${extraCmakeArgs()}"
     if (useMbedTLS) {
       echo 'Using mbedtls'
@@ -49,7 +50,7 @@ def buildWebRTCProject(useMbedTLS, thing_prefix) {
     sh """
         cd ./canary/webrtc-c/scripts &&
         chmod a+x cert_setup.sh &&
-        ./cert_setup.sh ${thing_prefix} &&
+        AWS_PROFILE=default ./cert_setup.sh ${thing_prefix} &&
         cd .. &&
         rm -rf build &&
         mkdir -p build &&

@@ -148,6 +148,8 @@ To use IoT credential provider to run canaries, navigate to the [canary director
 3. Set up IoT credential provider related environment variables by modifying `init.sh` to first use IoT credential provider (set `CANARY_USE_IOT_PROVIDER` to `TRUE`) and run: `./init.sh <thing-name-prefix>`
 4. Run the executable in the build directory by following the build instructions.
 
+Both scripts use the AWS CLI's normal credentials. To use a named profile, set `AWS_PROFILE`, for example `AWS_PROFILE=canary-admin ./cert_setup.sh <thing-name-prefix>`.
+
 
 ## References
 1. http://sdk.amazonaws.com/cpp/api/LATEST/index.html

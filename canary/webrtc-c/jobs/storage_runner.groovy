@@ -134,12 +134,13 @@ def buildWebRTCProject(thing_prefix) {
         chmod a+x '${repoDir}/canary/webrtc-c/scripts/build-storage-master.sh' &&
         '${repoDir}/canary/webrtc-c/scripts/build-storage-master.sh' '${params.GIT_URL}' '${params.GIT_HASH}'"""
 
-    // Generate IoT certs in a persistent directory outside the repo
+    // Generate IoT certs in a persistent directory outside the repo.
+    // cert_setup.sh runs with AWS_PROFILE=default: it uses the node's default AWS profile, as before, not the STS credentials exported in this build.
     sh """
         mkdir -p '${certsDir}' &&
         cd '${certsDir}' &&
         chmod a+x '${repoDir}/canary/webrtc-c/scripts/cert_setup.sh' &&
-        '${repoDir}/canary/webrtc-c/scripts/cert_setup.sh' '${thing_prefix}'"""
+        AWS_PROFILE=default '${repoDir}/canary/webrtc-c/scripts/cert_setup.sh' '${thing_prefix}'"""
 }
 
 def buildConsumerProject() {

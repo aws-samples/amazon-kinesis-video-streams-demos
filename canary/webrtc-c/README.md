@@ -68,6 +68,8 @@ To use IoT credential provider to run canaries, navigate to the [scripts directo
 3. Set up IoT credential provider related environment variables by modifying `init.sh` for master and `v_init.sh` for viewer to first use IoT credential provider (set `CANARY_USE_IOT_PROVIDER` to `TRUE`) and run: `./init.sh <thing-name-prefix>` and `./v_init.sh <thing-name-prefix>` respectively.
 4. Run the executable in the build directory by following the build and run instructions above.
 
+Both scripts use the AWS CLI's normal credentials. To use a named profile, set `AWS_PROFILE`, for example `AWS_PROFILE=canary-admin ./cert_setup.sh <thing-name-prefix>`.
+
 ## Cloudwatch Metrics
 
 The default Cloudwatch namespace is **KinesisVideoSDKCanary**. Each metric listed below will be emitted twice, 
@@ -212,7 +214,7 @@ Storage scenarios: `storage_runner.groovy` jobs are cron-triggered and take thei
 
 To change the build itself, pass extra cmake arguments, for example `-DUSE_AWS_LC=ON` to build webrtc-c with AWS-LC. On the orchestrator, set `RELEASE_EXTRA_CMAKE_ARGS` or `DEVELOP_EXTRA_CMAKE_ARGS` for that track's scenarios. On a storage job, release or develop, set `EXTRA_CMAKE_ARGS`. Only `-D<NAME>=<value>` entries separated by spaces are accepted. A change rebuilds the storage master. Some arguments do not fit every scenario. For example, `-DUSE_AWS_LC=ON` fails the MbedTLS scenarios because webrtc-c does not allow both.
 
-Before the first develop run, create the develop IoT things and storage streams once with `scripts/setup-develop-track.sh` (dry run by default, `--apply` to create).
+Before the first develop run, create the develop IoT things and storage streams once with `scripts/setup-develop-track.sh` (dry run by default, `--apply` to create). Pick the canary account with `AWS_PROFILE`, for example `AWS_PROFILE=canary-admin ./setup-develop-track.sh --apply`. The script stops if the credentials belong to another account.
 
 To build a specific ref locally, pass it to CMake: `cmake .. -DKVS_WEBRTC_C_REF=develop`.
 
