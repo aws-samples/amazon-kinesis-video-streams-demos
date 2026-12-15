@@ -45,6 +45,47 @@ MASTER_READY = false
 // The master waits for this before starting the C binary (used in VO Mixed Viewers).
 VIEWER_STARTED = false
 
+// SDK track. release builds webrtc-c main. develop builds webrtc-c develop. WEBRTC_C_REF overrides the ref of
+// either track, for example to run a feature branch. Storage jobs are cron-triggered and get their parameters
+// from the Jenkins job, so a develop job is a copy of a release job with SDK_TRACK=develop and labels ending
+// in DEVELOP_LABEL_SUFFIX (checked in 'Validate parameters').
+DEVELOP_LABEL_SUFFIX = 'Develop'
+
+def sdkTrack() {
+    return params.SDK_TRACK ?: 'release'
+}
+
+def webrtcRef() {
+    return params.WEBRTC_C_REF?.trim() ?: (sdkTrack() == 'develop' ? 'develop' : 'main')
+}
+
+// The ref is passed to cmake and git on the command line, so only allow characters a git ref can use.
+def isValidGitRef(ref) {
+    return ref ==~ /[A-Za-z0-9._\/-]+/
+}
+
+// Extra cmake arguments for either track, for example -DUSE_AWS_LC=ON to build webrtc-c with AWS-LC.
+// The string goes on the shell command line, so only -D<NAME>=<value> entries made of safe characters are allowed.
+@NonCPS
+def isValidCmakeArgs(args) {
+    def trimmed = args?.trim()
+    if (!trimmed) {
+        return true
+    }
+    return trimmed.split(/\s+/).every { it ==~ /-D[A-Za-z_][A-Za-z0-9_]*(:[A-Z]+)?=[A-Za-z0-9._\/+,:=@-]*/ }
+}
+
+def extraCmakeArgs() {
+    def args = params.EXTRA_CMAKE_ARGS?.trim()
+    return args ? args.split(/\s+/).join(' ') : ''
+}
+
+// Persistent storage build directory. Each track has its own, so release and develop builds on a shared node
+// never overwrite each other's repo, binary or caches.
+def storageHome() {
+    return sdkTrack() == 'develop' ? "${env.HOME}/webrtc-c-storage-master-develop" : "${env.HOME}/webrtc-c-storage-master"
+}
+
 // @NonCPS prevents Jenkins CPS from trying to serialize local variables in this
 // method.  java.util.regex.Matcher is NOT serializable — holding one across a CPS
 // step boundary (sh, sleep, echo …) causes NotSerializableException and kills the
@@ -56,13 +97,13 @@ def extractViewerStats(String output) {
 }
 
 def buildWebRTCProject(thing_prefix) {
-    def repoDir = "${env.HOME}/webrtc-c-storage-master/repo"
-    def certsDir = "${env.HOME}/webrtc-c-storage-master/certs/${thing_prefix}"
+    def repoDir = "${storageHome()}/repo"
+    def certsDir = "${storageHome()}/certs/${thing_prefix}"
 
     // Bootstrap: ensure repo exists and is on the correct commit
     sh """
-        mkdir -p '${env.HOME}/webrtc-c-storage-master'
-        exec 9>'${env.HOME}/webrtc-c-storage-master/.build.lock'
+        mkdir -p '${storageHome()}'
+        exec 9>'${storageHome()}/.build.lock'
         flock 9
         if [ ! -d '${repoDir}/.git' ]; then
             git clone '${params.GIT_URL}' '${repoDir}'
@@ -74,8 +115,8 @@ def buildWebRTCProject(thing_prefix) {
 
     // Sync cleanup cron script if it changed
     sh """
-        cmp -s '${repoDir}/canary/webrtc-c/scripts/cron/cleanup-master.sh' '${env.HOME}/webrtc-c-storage-master/cleanup-master.sh' \
-            || cp '${repoDir}/canary/webrtc-c/scripts/cron/cleanup-master.sh' '${env.HOME}/webrtc-c-storage-master/cleanup-master.sh'"""
+        cmp -s '${repoDir}/canary/webrtc-c/scripts/cron/cleanup-master.sh' '${storageHome()}/cleanup-master.sh' \
+            || cp '${repoDir}/canary/webrtc-c/scripts/cron/cleanup-master.sh' '${storageHome()}/cleanup-master.sh'"""
 
     // Build the binary (handles git fetch, skip-rebuild, and flock internally).
     // The sample media is not in git: build-storage-master.sh fetches the requested
@@ -87,6 +128,9 @@ def buildWebRTCProject(thing_prefix) {
         export CANARY_ASSET_PREFIX='${params.CANARY_ASSET_PREFIX ?: ''}'
         export CANARY_ASSET_REGION='${params.CANARY_ASSET_REGION ?: ''}'
         export AWS_DEFAULT_REGION='${params.AWS_DEFAULT_REGION ?: 'us-west-2'}'
+        export STORAGE_BUILD_HOME='${storageHome()}'
+        export WEBRTC_C_REF='${webrtcRef()}'
+        export EXTRA_CMAKE_ARGS='${extraCmakeArgs()}'
         chmod a+x '${repoDir}/canary/webrtc-c/scripts/build-storage-master.sh' &&
         '${repoDir}/canary/webrtc-c/scripts/build-storage-master.sh' '${params.GIT_URL}' '${params.GIT_HASH}'"""
 
@@ -102,9 +146,9 @@ def buildConsumerProject() {
     def consumerStartUpDelay = 45
     sleep consumerStartUpDelay
 
-    def repoDir = "${env.HOME}/webrtc-c-storage-master/repo"
-    def lockFile = "${env.HOME}/webrtc-c-storage-master/.build.lock"
-    def commitFile = "${env.HOME}/webrtc-c-storage-master/.consumer-last-commit"
+    def repoDir = "${storageHome()}/repo"
+    def lockFile = "${storageHome()}/.build.lock"
+    def commitFile = "${storageHome()}/.consumer-last-commit"
     def jarPath = "${repoDir}/canary/consumer-java/target/aws-kinesisvideo-producer-sdk-canary-consumer-1.0-SNAPSHOT.jar"
 
     def consumerEnvs = [
@@ -115,7 +159,7 @@ def buildConsumerProject() {
     // All git + build operations under flock to prevent concurrent consumers
     // from racing on the same repo and target/ directory
     sh """
-        mkdir -p '${env.HOME}/webrtc-c-storage-master'
+        mkdir -p '${storageHome()}'
         exec 9>'${lockFile}'
         flock 9
 
@@ -147,8 +191,8 @@ def buildConsumerProject() {
 
     // Sync cleanup cron script if it changed
     sh """
-        cmp -s '${repoDir}/canary/webrtc-c/scripts/cron/cleanup-consumer.sh' '${env.HOME}/webrtc-c-storage-master/cleanup-consumer.sh' \
-            || cp '${repoDir}/canary/webrtc-c/scripts/cron/cleanup-consumer.sh' '${env.HOME}/webrtc-c-storage-master/cleanup-consumer.sh'"""
+        cmp -s '${repoDir}/canary/webrtc-c/scripts/cron/cleanup-consumer.sh' '${storageHome()}/cleanup-consumer.sh' \
+            || cp '${repoDir}/canary/webrtc-c/scripts/cron/cleanup-consumer.sh' '${storageHome()}/cleanup-consumer.sh'"""
 
     // Fetch the video frame set verify.py uses as the SSIM reference (the same set the
     // master streams). The frames are not in git: fetch-asset-set.sh downloads them from
@@ -348,7 +392,7 @@ def publishViewerConnectionSuccessRate(scenarioLabel) {
 
 def buildStorageCanary(isConsumer, params) {
     def thing_prefix = "${env.JOB_NAME}-${params.RUNNER_LABEL}"
-    def certsDir = "${env.HOME}/webrtc-c-storage-master/certs/${thing_prefix}"
+    def certsDir = "${storageHome()}/certs/${thing_prefix}"
     def endpoint = "${certsDir}/iot-credential-provider.txt"
     def core_cert_file = "${certsDir}/${thing_prefix}_certificate.pem"
     def private_key_file = "${certsDir}/${thing_prefix}_private.key"
@@ -383,7 +427,7 @@ def buildStorageCanary(isConsumer, params) {
         'CANARY_ASSET_SET': params.STORAGE_ASSET_SET ?: ''
     ]
 
-    def repoDir = "${env.HOME}/webrtc-c-storage-master/repo"
+    def repoDir = "${storageHome()}/repo"
 
     def consumerEnvs = [
         'JAVA_HOME': "/opt/jdk-11.0.20",
@@ -431,7 +475,7 @@ def buildStorageCanary(isConsumer, params) {
             }
         }
 
-        def buildDir = "${env.HOME}/webrtc-c-storage-master/build"
+        def buildDir = "${storageHome()}/build"
         pushKeepAlive('MasterStarted')
         withRunnerWrapper(envs) {
             // Timeout: duration + 5 min buffer. The C binary should exit on its own
@@ -572,6 +616,9 @@ pipeline {
         string(name: 'CANARY_ASSET_PREFIX', defaultValue: '', description: 'S3 key prefix of the media assets, e.g. webrtc-canary/frame-sets/v1. REQUIRED (see CANARY_ASSET_BUCKET).')
         string(name: 'CANARY_ASSET_REGION', defaultValue: '', description: 'Region of the S3 asset bucket. May differ from AWS_DEFAULT_REGION. Empty falls back to AWS_DEFAULT_REGION.')
         string(name: 'JS_BRANCH', defaultValue: 'master', description: 'JS SDK branch name to clone and serve locally (default: master)')
+        choice(name: 'SDK_TRACK', choices: ["release", "develop"], description: 'release builds webrtc-c main. develop builds webrtc-c develop, and needs RUNNER_LABEL and SCENARIO_LABEL ending in Develop.')
+        string(name: 'WEBRTC_C_REF', defaultValue: '', description: 'webrtc-c branch, tag or SHA. Empty uses the track default.')
+        string(name: 'EXTRA_CMAKE_ARGS', defaultValue: '', description: 'Extra cmake arguments, -D<NAME>=<value> entries separated by spaces, for example -DUSE_AWS_LC=ON.')
         string(name: 'STS_DURATION_SECONDS', defaultValue: '43200', description: 'STS session duration. Use 3600 for nodes with role-chained credentials (e.g. rpi5-master, whose IoT-certificate base credentials cap chained sessions at 1 hour).')
     }
     
@@ -580,6 +627,28 @@ pipeline {
     }
 
     stages {
+        stage('Validate parameters') {
+            steps {
+                script {
+                    if (!isValidGitRef(webrtcRef())) {
+                        error "Invalid WEBRTC_C_REF '${webrtcRef()}'"
+                    }
+                    if (!isValidCmakeArgs(params.EXTRA_CMAKE_ARGS)) {
+                        error "Invalid EXTRA_CMAKE_ARGS '${params.EXTRA_CMAKE_ARGS}'. Use -D<NAME>=<value> entries separated by spaces."
+                    }
+                    // Channel, stream and metric names come from the labels. A develop job that kept the release
+                    // labels would write into the release time series, so refuse to run it.
+                    if (sdkTrack() == 'develop') {
+                        for (def label in [params.RUNNER_LABEL, params.SCENARIO_LABEL]) {
+                            if (!label?.endsWith(DEVELOP_LABEL_SUFFIX)) {
+                                error "SDK_TRACK=develop needs RUNNER_LABEL and SCENARIO_LABEL ending in ${DEVELOP_LABEL_SUFFIX}, got '${label}'"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         stage('Skip if duplicate') {
             steps {
                 script {
@@ -625,7 +694,7 @@ pipeline {
             steps {
                 script {
                     currentBuild.displayName = "${params.RUNNER_LABEL} [#${BUILD_NUMBER}]"
-                    currentBuild.description = "Endpoint: ${params.ENDPOINT}\nRegion: ${params.AWS_DEFAULT_REGION}"
+                    currentBuild.description = "Endpoint: ${params.ENDPOINT}\nRegion: ${params.AWS_DEFAULT_REGION}\nSDK track: ${sdkTrack()}\nwebrtc-c ref: ${webrtcRef()}\nExtra cmake args: ${extraCmakeArgs() ?: 'none'}"
                 }
             }
         }

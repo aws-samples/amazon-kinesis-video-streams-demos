@@ -194,3 +194,26 @@ Finally, our canary is up and running. But, now, we want to make changes to the 
 To achieve this, the update process uses the rolling update technique:
 
 ![update-flow](./docs/update-flow.png)
+
+#### SDK Tracks
+
+Each scenario runs on two SDK tracks.
+
+| Track | webrtc-c ref | Labels | Storage build dir on the node |
+|---|---|---|---|
+| `release` | `main` | unchanged, for example `OpenSSLPeriodic` | `~/webrtc-c-storage-master` |
+| `develop` | `develop`, or the ref you set | `Develop` appended, for example `OpenSSLPeriodicDevelop` | `~/webrtc-c-storage-master-develop` |
+
+The runners name channels, streams, IoT things and log streams after `RUNNER_LABEL`, and the CloudWatch label dimension (`WebRTCSDKCanaryLabel`, `StorageWebRTCSDKCanaryLabel`) after `SCENARIO_LABEL`. The suffix keeps the two tracks apart.
+
+P2P and signaling scenarios: the orchestrator starts each scenario once per track. To run a feature branch on the develop track, start the orchestrator with **Build with Parameters** and set `WEBRTC_DEVELOP_REF` to the branch, tag or SHA. The rolling update then moves all develop scenarios to that ref. The release track always builds `main`.
+
+Storage scenarios: `storage_runner.groovy` jobs are cron-triggered and take their parameters from the Jenkins job. The develop track is a copy of the release storage job named `webrtc-storage-canary-runner-develop`, with `SDK_TRACK=develop` and `Develop` appended to `RUNNER_LABEL` and `SCENARIO_LABEL` in every cron entry. Set `WEBRTC_C_REF` on that job to run a feature branch. The runner refuses a develop run whose labels do not end in `Develop`.
+
+To change the build itself, pass extra cmake arguments, for example `-DUSE_AWS_LC=ON` to build webrtc-c with AWS-LC. On the orchestrator, set `RELEASE_EXTRA_CMAKE_ARGS` or `DEVELOP_EXTRA_CMAKE_ARGS` for that track's scenarios. On a storage job, release or develop, set `EXTRA_CMAKE_ARGS`. Only `-D<NAME>=<value>` entries separated by spaces are accepted. A change rebuilds the storage master. Some arguments do not fit every scenario. For example, `-DUSE_AWS_LC=ON` fails the MbedTLS scenarios because webrtc-c does not allow both.
+
+Before the first develop run, create the develop IoT things and storage streams once with `scripts/setup-develop-track.sh` (dry run by default, `--apply` to create).
+
+To build a specific ref locally, pass it to CMake: `cmake .. -DKVS_WEBRTC_C_REF=develop`.
+
+`dashboards/webrtc-c-develop-dashboard.json` is a CloudWatch dashboard body with the WebRTC C SDK and Storage WebRTC C SDK graphs of the KVS SDK Diagnose Dashboard wiki page, pointed at the develop labels.

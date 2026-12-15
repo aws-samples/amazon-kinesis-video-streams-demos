@@ -4,12 +4,43 @@ START_TIMESTAMP = new Date().getTime()
 RUNNING_NODES_IN_BUILDING = 0
 HAS_ERROR = false
 
+// SDK track. release builds webrtc-c main. develop builds webrtc-c develop. WEBRTC_C_REF overrides the ref of
+// either track, for example to run a feature branch on the develop track.
+def sdkTrack() {
+    return params.SDK_TRACK ?: 'release'
+}
+
+def webrtcRef() {
+    return params.WEBRTC_C_REF?.trim() ?: (sdkTrack() == 'develop' ? 'develop' : 'main')
+}
+
+// The ref is passed to cmake on the command line, so only allow characters a git ref can use.
+def isValidGitRef(ref) {
+    return ref ==~ /[A-Za-z0-9._\/-]+/
+}
+
+// Extra cmake arguments for either track, for example -DUSE_AWS_LC=ON to build webrtc-c with AWS-LC.
+// The string goes on the shell command line, so only -D<NAME>=<value> entries made of safe characters are allowed.
+@NonCPS
+def isValidCmakeArgs(args) {
+    def trimmed = args?.trim()
+    if (!trimmed) {
+        return true
+    }
+    return trimmed.split(/\s+/).every { it ==~ /-D[A-Za-z_][A-Za-z0-9_]*(:[A-Z]+)?=[A-Za-z0-9._\/+,:=@-]*/ }
+}
+
+def extraCmakeArgs() {
+    def args = params.EXTRA_CMAKE_ARGS?.trim()
+    return args ? args.split(/\s+/).join(' ') : ''
+}
+
 def buildWebRTCProject(useMbedTLS, thing_prefix) {
     echo 'Flag set to ' + useMbedTLS
     checkout([$class: 'GitSCM', branches: [[name: params.GIT_HASH ]],
               userRemoteConfigs: [[url: params.GIT_URL]]])
 
-    def configureCmd = "cmake .. -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=\"\$PWD\""
+    def configureCmd = "cmake .. -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=\"\$PWD\" -DKVS_WEBRTC_C_REF='${webrtcRef()}' ${extraCmakeArgs()}"
     if (useMbedTLS) {
       echo 'Using mbedtls'
       configureCmd += " -DCANARY_USE_OPENSSL=OFF -DCANARY_USE_MBEDTLS=ON"
@@ -160,6 +191,9 @@ pipeline {
         string(name: 'GIT_HASH')
         string(name: 'AWS_DEFAULT_REGION')
         booleanParam(name: 'FIRST_ITERATION', defaultValue: true)
+        choice(name: 'SDK_TRACK', choices: ["release", "develop"], description: 'release builds webrtc-c main. develop builds webrtc-c develop.')
+        string(name: 'WEBRTC_C_REF', defaultValue: '', description: 'webrtc-c branch, tag or SHA. Empty uses the track default.')
+        string(name: 'EXTRA_CMAKE_ARGS', defaultValue: '', description: 'Extra cmake arguments, -D<NAME>=<value> entries separated by spaces, for example -DUSE_AWS_LC=ON.')
     }
 
     environment {
@@ -167,6 +201,19 @@ pipeline {
     }
 
     stages {
+        stage('Validate parameters') {
+            steps {
+                script {
+                    if (!isValidGitRef(webrtcRef())) {
+                        error "Invalid WEBRTC_C_REF '${webrtcRef()}'"
+                    }
+                    if (!isValidCmakeArgs(params.EXTRA_CMAKE_ARGS)) {
+                        error "Invalid EXTRA_CMAKE_ARGS '${params.EXTRA_CMAKE_ARGS}'. Use -D<NAME>=<value> entries separated by spaces."
+                    }
+                }
+            }
+        }
+
         stage('Fetch STS credentials and export to env vars') {
             steps {
                 script {
@@ -188,7 +235,7 @@ pipeline {
             steps {
                 script {
                     currentBuild.displayName = "${params.RUNNER_LABEL} [#${BUILD_NUMBER}]"
-                    currentBuild.description = "Executed on: ${NODE_NAME}\n"
+                    currentBuild.description = "Executed on: ${NODE_NAME}\nSDK track: ${sdkTrack()}\nwebrtc-c ref: ${webrtcRef()}\nExtra cmake args: ${extraCmakeArgs() ?: 'none'}\n"
                 }
             }
         }
@@ -277,6 +324,8 @@ pipeline {
 
                 if (currentBuild.result == 'ABORTED') {
                     echo "Build was aborted, skipping reschedule"
+                } else if (!isValidGitRef(webrtcRef()) || !isValidCmakeArgs(params.EXTRA_CMAKE_ARGS)) {
+                    echo "Invalid WEBRTC_C_REF or EXTRA_CMAKE_ARGS, skipping reschedule"
                 } else {
                     def rescheduleParams = [
                       string(name: 'AWS_DEFAULT_REGION', value: params.AWS_DEFAULT_REGION),
@@ -299,6 +348,9 @@ pipeline {
                       string(name: 'MIN_RETRY_DELAY_IN_SECONDS', value: params.MIN_RETRY_DELAY_IN_SECONDS),
                       string(name: 'GIT_URL', value: params.GIT_URL),
                       string(name: 'GIT_HASH', value: params.GIT_HASH),
+                      string(name: 'SDK_TRACK', value: params.SDK_TRACK),
+                      string(name: 'WEBRTC_C_REF', value: params.WEBRTC_C_REF),
+                      string(name: 'EXTRA_CMAKE_ARGS', value: params.EXTRA_CMAKE_ARGS),
                       booleanParam(name: 'FIRST_ITERATION', value: false)
                     ]
 
