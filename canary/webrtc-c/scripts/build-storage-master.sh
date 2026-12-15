@@ -5,16 +5,19 @@
 # the Jenkins workspace. Skips the build entirely when neither the canary repo
 # nor the webrtc-c dependency has changed since the last successful build.
 #
-# Persistent location: ~/webrtc-c-storage-master/
+# Persistent location: $STORAGE_BUILD_HOME (default ~/webrtc-c-storage-master/). Each SDK track uses
+# its own location, so the release and develop builds never overwrite each other on a shared node.
 #   repo/   — full git clone used for building
 #   build/  — cmake output including the binary and FetchContent deps
 #   logs/   — build logs (last 10 kept)
 #   .last-commit       — canary repo commit hash of last build
-#   .webrtc-c-version  — webrtc-c GIT_TAG from CMakeLists.txt
+#   .webrtc-c-version  — resolved webrtc-c commit of the last build
 #   .build.lock        — flock target
 #
 # Usage:
-#   ./build-storage-master.sh <git_url> <git_hash> [openssl|mbedtls]
+#   [STORAGE_BUILD_HOME=<dir>] [WEBRTC_C_REF=<ref>] ./build-storage-master.sh <git_url> <git_hash> [openssl|mbedtls]
+#
+#   WEBRTC_C_REF  webrtc-c branch, tag or SHA to build. Defaults to the KVS_WEBRTC_C_REF default in CMakeLists.txt.
 #
 # Outputs the path to the built binary on stdout (last line).
 
@@ -24,7 +27,7 @@ GIT_URL="${1:?Usage: build-storage-master.sh <git_url> <git_hash> [openssl|mbedt
 GIT_HASH="${2:?Usage: build-storage-master.sh <git_url> <git_hash> [openssl|mbedtls]}"
 TLS_BACKEND="${3:-openssl}"
 
-BUILD_HOME="${HOME}/webrtc-c-storage-master"
+BUILD_HOME="${STORAGE_BUILD_HOME:-${HOME}/webrtc-c-storage-master}"
 REPO_DIR="${BUILD_HOME}/repo"
 BUILD_DIR="${BUILD_HOME}/build"
 LOGS_DIR="${BUILD_HOME}/logs"
@@ -61,17 +64,20 @@ CURRENT_COMMIT=$(cd "$REPO_DIR" && git rev-parse HEAD)
 echo "Current commit: ${CURRENT_COMMIT:0:12}"
 
 # ---------------------------------------------------------------------------
-# 2. Extract webrtc-c dependency version from CMakeLists.txt
+# 2. Resolve the webrtc-c ref: WEBRTC_C_REF if set, else the KVS_WEBRTC_C_REF default in CMakeLists.txt
 # ---------------------------------------------------------------------------
-WEBRTC_GIT_TAG=$(grep 'GIT_TAG' "$REPO_DIR/canary/webrtc-c/CMakeLists.txt" \
-    | head -1 \
-    | sed 's/.*GIT_TAG\s*//' | tr -d '[:space:]') || true
-echo "Parsed webrtc-c GIT_TAG: '${WEBRTC_GIT_TAG}'"
+WEBRTC_GIT_TAG="${WEBRTC_C_REF:-}"
+if [ -z "$WEBRTC_GIT_TAG" ]; then
+    WEBRTC_GIT_TAG=$(grep 'set(KVS_WEBRTC_C_REF' "$REPO_DIR/canary/webrtc-c/CMakeLists.txt" \
+        | head -1 \
+        | sed 's/.*set(KVS_WEBRTC_C_REF[[:space:]]*"\([^"]*\)".*/\1/' | tr -d '[:space:]') || true
+fi
+echo "webrtc-c ref: '${WEBRTC_GIT_TAG}'"
 
 if [ -z "$WEBRTC_GIT_TAG" ]; then
-    echo "WARNING: Could not parse webrtc-c version from CMakeLists.txt, forcing rebuild"
-    echo "DEBUG: GIT_TAG lines in CMakeLists.txt:"
-    grep 'GIT_TAG' "$REPO_DIR/canary/webrtc-c/CMakeLists.txt" || echo "  (none found)"
+    echo "WARNING: Could not determine the webrtc-c ref, forcing rebuild"
+    echo "DEBUG: KVS_WEBRTC_C_REF lines in CMakeLists.txt:"
+    grep 'KVS_WEBRTC_C_REF' "$REPO_DIR/canary/webrtc-c/CMakeLists.txt" || echo "  (none found)"
     CURRENT_WEBRTC_VERSION="unknown-$(date +%s)"
 else
     # Resolve branch/tag names to actual commit SHA so we detect upstream changes
@@ -131,6 +137,9 @@ BUILD_LOG="${LOGS_DIR}/build-$(date +%s).log"
 echo "Building... (log: $BUILD_LOG)"
 
 CMAKE_FLAGS="-DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=${BUILD_DIR}"
+if [ -n "$WEBRTC_GIT_TAG" ]; then
+    CMAKE_FLAGS="$CMAKE_FLAGS -DKVS_WEBRTC_C_REF=${WEBRTC_GIT_TAG}"
+fi
 if [ "$TLS_BACKEND" = "mbedtls" ]; then
     CMAKE_FLAGS="$CMAKE_FLAGS -DCANARY_USE_OPENSSL=OFF -DCANARY_USE_MBEDTLS=ON"
 fi

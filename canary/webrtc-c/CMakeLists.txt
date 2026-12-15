@@ -8,10 +8,15 @@ include(FetchContent)
 option(CANARY_USE_OPENSSL "OPenssl" ON)
 option(CANARY_USE_MBEDTLS "MBedtls" OFF)
 
+# WebRTC C SDK ref (branch, tag or SHA). The release track uses main. The develop track passes
+# -DKVS_WEBRTC_C_REF=develop, or a feature branch. scripts/build-storage-master.sh reads this default.
+set(KVS_WEBRTC_C_REF "main" CACHE STRING "amazon-kinesis-video-streams-webrtc-sdk-c ref to build")
+message(STATUS "KVS WebRTC C SDK ref: ${KVS_WEBRTC_C_REF}")
+
 FetchContent_Declare(
   webrtc
   GIT_REPOSITORY https://github.com/awslabs/amazon-kinesis-video-streams-webrtc-sdk-c
-  GIT_TAG        develop
+  GIT_TAG        ${KVS_WEBRTC_C_REF}
 )
 
 FetchContent_Declare(
