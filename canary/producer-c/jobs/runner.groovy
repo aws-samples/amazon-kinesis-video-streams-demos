@@ -12,19 +12,75 @@ def iotPrefix(params) {
   return params.KVS_SDK_TRACK == 'develop' ? "dev${env.NODE_NAME}" : "${env.NODE_NAME}"
 }
 
+// Per-layer refs for the develop track (KVS_PIC_REF and KVS_PRODUCER_C_REF), passed to cmake.
+// Empty keeps the KvsSdkSource.cmake default, develop. The release track ignores them.
+DEVELOP_REF_NAMES = ['KVS_PIC_REF', 'KVS_PRODUCER_C_REF']
+
+// The string goes on the cmake command line, so only -D<NAME>=<value> entries made of safe characters are allowed.
+@NonCPS
+def isValidCmakeArgs(args) {
+  def trimmed = args?.trim()
+  if (!trimmed) {
+    return true
+  }
+  return trimmed.split(/\s+/).every { it ==~ /-D[A-Za-z_][A-Za-z0-9_]*(:[A-Z]+)?=[A-Za-z0-9._\/+,:=@-]*/ }
+}
+
+// Develop-track cmake flags: the per-layer refs.
+def developRefFlags(params) {
+  if (params.KVS_SDK_TRACK != 'develop') {
+    return ''
+  }
+  def flags = ''
+  for (def name in DEVELOP_REF_NAMES) {
+    def ref = params[name]?.trim()
+    if (ref) {
+      // The ref is placed on the cmake command line, so only allow characters a git ref can use.
+      if (!(ref ==~ /[A-Za-z0-9._\/-]+/)) {
+        error "Invalid ${name} '${ref}'"
+      }
+      flags += " -D${name}=${ref}"
+    }
+  }
+  return flags
+}
+
+// EXTRA_CMAKE_ARGS on either track, normalised to single spaces. Empty when unset.
+def extraCmakeArgs(params) {
+  def extraArgs = params.EXTRA_CMAKE_ARGS?.trim()
+  if (!extraArgs) {
+    return ''
+  }
+  if (!isValidCmakeArgs(extraArgs)) {
+    error "Invalid EXTRA_CMAKE_ARGS '${extraArgs}'. Use -D<NAME>=<value> entries separated by spaces."
+  }
+  return extraArgs.split(/\s+/).join(' ')
+}
+
 def buildProducer(params) {
   // A develop-track build always starts from a clean build dir so FetchContent re-resolves the branch heads
   // instead of reusing the SDK sources cached by the previous iteration.
   def cleanBuildDir = params.KVS_SDK_TRACK == 'develop' ? 'rm -rf build &&' : ''
+  // A release-track build reuses build/, and cmake keeps -D values in CMakeCache.txt. Wipe build/ when
+  // EXTRA_CMAKE_ARGS differs from the last successful build, so removed arguments do not linger.
+  def extraArgs = extraCmakeArgs(params)
+  def wipeOnArgsChange = params.KVS_SDK_TRACK == 'develop' ? '' : """
+    if [ "\$(cat .extra-cmake-args 2>/dev/null)" != '${extraArgs}' ]; then
+      echo "Extra cmake args changed since the last build, wiping build/" &&
+      rm -rf build .extra-cmake-args
+    fi &&
+  """
+  def recordArgs = params.KVS_SDK_TRACK == 'develop' ? '' : "&& echo '${extraArgs}' > ../.extra-cmake-args"
   sh  """
     cd ./canary/producer-c &&
     chmod a+x cert_setup.sh &&
     ./cert_setup.sh ${iotPrefix(params)} &&
     ${cleanBuildDir}
+    ${wipeOnArgsChange}
     mkdir -p build &&
     cd build && 
-    cmake .. -DKVS_SDK_TRACK=${params.KVS_SDK_TRACK} && 
-    make -j4
+    cmake .. -DKVS_SDK_TRACK=${params.KVS_SDK_TRACK}${developRefFlags(params)} ${extraArgs} && 
+    make -j4 ${recordArgs}
   """
 }
 
@@ -171,6 +227,9 @@ pipeline {
         string(name: 'TRACK_TYPE')
         // release: Producer C master with its pinned PIC tag. develop: PIC and Producer C from develop.
         choice(name: 'KVS_SDK_TRACK', choices: ["release", "develop"])
+        string(name: 'KVS_PIC_REF', defaultValue: '', description: 'amazon-kinesis-video-streams-pic ref for the develop track. Empty means develop.')
+        string(name: 'KVS_PRODUCER_C_REF', defaultValue: '', description: 'amazon-kinesis-video-streams-producer-c ref for the develop track. Empty means develop.')
+        string(name: 'EXTRA_CMAKE_ARGS', defaultValue: '', description: 'Extra cmake arguments, -D<NAME>=<value> entries separated by spaces.')
         booleanParam(name: 'FIRST_ITERATION', defaultValue: true)
         booleanParam(name: 'USE_IOT')
     }
@@ -206,7 +265,7 @@ pipeline {
             steps {
                 script {
                     currentBuild.displayName = "${params.CANARY_TYPE}-${params.RUNNER_LABEL} [#${BUILD_NUMBER}]"
-                    currentBuild.description = "Executed on: ${NODE_NAME}\nSDK track: ${params.KVS_SDK_TRACK}\n"
+                    currentBuild.description = "Executed on: ${NODE_NAME}\nSDK track: ${params.KVS_SDK_TRACK}${developRefFlags(params)}\nExtra cmake args: ${extraCmakeArgs(params) ?: 'none'}\n"
                 }
             }
         }
@@ -279,6 +338,9 @@ pipeline {
                                 string(name: 'CANARY_RUN_SCENARIO', value: params.CANARY_RUN_SCENARIO),
                                 string(name: 'TRACK_TYPE', value: params.TRACK_TYPE),
                                 string(name: 'KVS_SDK_TRACK', value: params.KVS_SDK_TRACK),
+                                string(name: 'KVS_PIC_REF', value: params.KVS_PIC_REF),
+                                string(name: 'KVS_PRODUCER_C_REF', value: params.KVS_PRODUCER_C_REF),
+                                string(name: 'EXTRA_CMAKE_ARGS', value: params.EXTRA_CMAKE_ARGS),
                                 booleanParam(name: 'FIRST_ITERATION', value: false)
                             ],
                     wait: false

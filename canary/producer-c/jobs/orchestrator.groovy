@@ -52,6 +52,46 @@ def findRunners() {
                     .findAll(filterClosure)
 }
 
+// Refs (branch, tag or SHA) the develop track builds, one per SDK layer. Set them with Build with Parameters,
+// for example to run a feature branch. The runner passes them to cmake as KVS_PIC_REF and KVS_PRODUCER_C_REF
+// (see canary/cmake/KvsSdkSource.cmake). The release track ignores them.
+DEVELOP_REF_PARAMS = [PIC_DEVELOP_REF: 'KVS_PIC_REF', PRODUCER_C_DEVELOP_REF: 'KVS_PRODUCER_C_REF']
+
+def developRef(paramName) {
+    return params[paramName]?.trim() ?: "develop"
+}
+
+def extraCmakeArgsForTrack(track) {
+    def args = track == "develop" ? params.DEVELOP_EXTRA_CMAKE_ARGS : params.RELEASE_EXTRA_CMAKE_ARGS
+    return args?.trim() ?: ""
+}
+
+// Same rule as the runner: only -D<NAME>=<value> entries made of safe characters, because the runner puts the
+// string on the cmake command line.
+@NonCPS
+def isValidCmakeArgs(args) {
+    def trimmed = args?.trim()
+    if (!trimmed) {
+        return true
+    }
+    return trimmed.split(/\s+/).every { it ==~ /-D[A-Za-z_][A-Za-z0-9_]*(:[A-Z]+)?=[A-Za-z0-9._\/+,:=@-]*/ }
+}
+
+// Parameters every release job gets: the release extra cmake arguments.
+def releaseParams() {
+    return [string(name: 'EXTRA_CMAKE_ARGS', value: extraCmakeArgsForTrack("release"))]
+}
+
+// Parameters every develop job gets: the per-layer refs and the develop extra cmake arguments.
+def developRefParams() {
+    def refParams = []
+    for (def paramName in DEVELOP_REF_PARAMS.keySet()) {
+        refParams << string(name: DEVELOP_REF_PARAMS[paramName], value: developRef(paramName))
+    }
+    refParams << string(name: 'EXTRA_CMAKE_ARGS', value: extraCmakeArgsForTrack("develop"))
+    return refParams
+}
+
 NEXT_AVAILABLE_RUNNER = null
 ACTIVE_RUNNERS = [] 
 
@@ -64,9 +104,31 @@ pipeline {
         disableConcurrentBuilds()
     }
 
+    parameters {
+        string(name: 'RELEASE_EXTRA_CMAKE_ARGS', defaultValue: '', description: 'Extra cmake arguments for every release job, -D<NAME>=<value> entries separated by spaces.')
+        string(name: 'DEVELOP_EXTRA_CMAKE_ARGS', defaultValue: '', description: 'Extra cmake arguments for every develop job, -D<NAME>=<value> entries separated by spaces.')
+        string(name: 'PIC_DEVELOP_REF', defaultValue: 'develop', description: 'amazon-kinesis-video-streams-pic branch, tag or SHA for the develop track')
+        string(name: 'PRODUCER_C_DEVELOP_REF', defaultValue: 'develop', description: 'amazon-kinesis-video-streams-producer-c branch, tag or SHA for the develop track')
+    }
+
     stages {
         stage('Checkout') {
             steps {
+                script {
+                    // The refs reach cmake and git on the runner command line, so only allow git ref characters.
+                    for (def paramName in DEVELOP_REF_PARAMS.keySet()) {
+                        if (!(developRef(paramName) ==~ /[A-Za-z0-9._\/-]+/)) {
+                            error "Invalid ${paramName} '${developRef(paramName)}'"
+                        }
+                        echo "Develop track ${paramName}=${developRef(paramName)}"
+                    }
+                    for (def track in ["release", "develop"]) {
+                        if (!isValidCmakeArgs(extraCmakeArgsForTrack(track))) {
+                            error "Invalid ${track.toUpperCase()}_EXTRA_CMAKE_ARGS '${extraCmakeArgsForTrack(track)}'. Use -D<NAME>=<value> entries separated by spaces."
+                        }
+                        echo "${track} extra cmake args: ${extraCmakeArgsForTrack(track) ?: 'none'}"
+                    }
+                }
                 checkout([$class: 'GitSCM', branches: [[name: GIT_HASH ]],
                           userRemoteConfigs: [[url: GIT_URL]]])
             }
@@ -117,7 +179,7 @@ pipeline {
                         // TODO: Use matrix to provide configurability in parameters
                         build(
                             job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + [
+                            parameters: COMMON_PARAMS + releaseParams() + [
                                 booleanParam(name: 'USE_IOT', value: false),
                                 string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
                                 string(name: 'PRODUCER_NODE_LABEL', value: "producer-uw2"),
@@ -134,7 +196,7 @@ pipeline {
 
                         build(
                             job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + [
+                            parameters: COMMON_PARAMS + releaseParams() + [
                                 booleanParam(name: 'USE_IOT', value: true),
                                 string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
                                 string(name: 'PRODUCER_NODE_LABEL', value: "producer-uw2"),
@@ -150,7 +212,7 @@ pipeline {
                         )
                         build(
                             job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + [
+                            parameters: COMMON_PARAMS + releaseParams() + [
                                 booleanParam(name: 'USE_IOT', value: true),
                                 string(name: 'CANARY_DURATION_IN_SECONDS', value: SHORT_RUN_DURATION_IN_SECONDS.toString()),
                                 string(name: 'PRODUCER_NODE_LABEL', value: "producer-uw2"),
@@ -166,7 +228,7 @@ pipeline {
                         )
                         build(
                             job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + [
+                            parameters: COMMON_PARAMS + releaseParams() + [
                                 booleanParam(name: 'USE_IOT', value: true),
                                 string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
                                 string(name: 'PRODUCER_NODE_LABEL', value: "producer-uw2"),
@@ -182,7 +244,7 @@ pipeline {
                         )
                         build(
                             job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + [
+                            parameters: COMMON_PARAMS + releaseParams() + [
                                 booleanParam(name: 'USE_IOT', value: true),
                                 string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
                                 string(name: 'PRODUCER_NODE_LABEL', value: "producer-uw2"),
@@ -203,7 +265,7 @@ pipeline {
                         // jobs use their own things (see runner iotPrefix).
                         build(
                             job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + [
+                            parameters: COMMON_PARAMS + developRefParams() + [
                                 booleanParam(name: 'USE_IOT', value: false),
                                 string(name: 'KVS_SDK_TRACK', value: "develop"),
                                 string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
@@ -220,7 +282,7 @@ pipeline {
                         )
                         build(
                             job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + [
+                            parameters: COMMON_PARAMS + developRefParams() + [
                                 booleanParam(name: 'USE_IOT', value: true),
                                 string(name: 'KVS_SDK_TRACK', value: "develop"),
                                 string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
@@ -237,7 +299,7 @@ pipeline {
                         )
                         build(
                             job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + [
+                            parameters: COMMON_PARAMS + developRefParams() + [
                                 booleanParam(name: 'USE_IOT', value: true),
                                 string(name: 'KVS_SDK_TRACK', value: "develop"),
                                 string(name: 'CANARY_DURATION_IN_SECONDS', value: SHORT_RUN_DURATION_IN_SECONDS.toString()),
@@ -254,7 +316,7 @@ pipeline {
                         )
                         build(
                             job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + [
+                            parameters: COMMON_PARAMS + developRefParams() + [
                                 booleanParam(name: 'USE_IOT', value: true),
                                 string(name: 'KVS_SDK_TRACK', value: "develop"),
                                 string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
@@ -271,7 +333,7 @@ pipeline {
                         )
                         build(
                             job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + [
+                            parameters: COMMON_PARAMS + developRefParams() + [
                                 booleanParam(name: 'USE_IOT', value: true),
                                 string(name: 'KVS_SDK_TRACK', value: "develop"),
                                 string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
