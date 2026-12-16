@@ -215,5 +215,3 @@ To change the build itself, pass extra cmake arguments, for example `-DUSE_AWS_L
 Before the first develop run, create the develop IoT things and storage streams once with `scripts/setup-develop-track.sh` (dry run by default, `--apply` to create).
 
 To build a specific ref locally, pass it to CMake: `cmake .. -DKVS_WEBRTC_C_REF=develop`.
-
-`dashboards/webrtc-c-develop-dashboard.json` is a CloudWatch dashboard body with the WebRTC C SDK and Storage WebRTC C SDK graphs of the KVS SDK Diagnose Dashboard wiki page, pointed at the develop labels.
