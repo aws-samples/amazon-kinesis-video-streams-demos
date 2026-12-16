@@ -214,4 +214,6 @@ To change the build itself, pass extra cmake arguments, for example `-DUSE_AWS_L
 
 Before the first develop run, create the develop IoT things and storage streams once with `scripts/setup-develop-track.sh` (dry run by default, `--apply` to create).
 
+Do not start a runner job by hand. Only the orchestrator starts runners, with every scenario parameter set. A runner run with an empty scenario parameter, or a `Develop` label on the release track, fails at `Validate parameters` and does not reschedule itself.
+
 To build a specific ref locally, pass it to CMake: `cmake .. -DKVS_WEBRTC_C_REF=develop`.
