@@ -218,4 +218,4 @@ Before the first develop run, create the develop IoT things and storage streams 
 
 To build a specific ref locally, pass it to CMake: `cmake .. -DKVS_WEBRTC_C_REF=develop`.
 
-`dashboards/webrtc-c-develop-dashboard.json` is a CloudWatch dashboard body with the WebRTC C SDK and Storage WebRTC C SDK graphs, pointed at the develop labels.
+`dashboards/webrtc-c-develop-dashboard.json` is a CloudWatch dashboard body with the WebRTC C SDK and Storage WebRTC C SDK graphs of the KVS SDK Diagnose Dashboard wiki page, pointed at the develop labels.
