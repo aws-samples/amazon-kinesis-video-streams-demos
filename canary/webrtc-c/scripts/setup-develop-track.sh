@@ -14,12 +14,12 @@
 # webrtc-storage-canary-runner-develop-StoragePeriodicDevelop. Stream retention matches the release streams.
 #
 # Usage:
-#   AWS_PROFILE=<profile> ./setup-develop-track.sh            print what would be created (no AWS writes)
-#   AWS_PROFILE=<profile> ./setup-develop-track.sh --apply    create the missing resources
+#   AWS_PROFILE=<profile> ./setup-develop-track.sh                                   print what would be created
+#   AWS_PROFILE=<profile> EXPECTED_ACCOUNT=<account id> ./setup-develop-track.sh --apply   create the missing resources
 #
-# Uses the AWS CLI's normal credentials: AWS_PROFILE if set, else the default credential chain. The script stops
-# unless those credentials belong to EXPECTED_ACCOUNT (default: the canary account). Existing resources are left
-# as they are.
+# Uses the AWS CLI's normal credentials: AWS_PROFILE if set, else the default credential chain. The dry run prints
+# the account it would use. --apply needs EXPECTED_ACCOUNT set to the canary account ID and stops if the
+# credentials belong to any other account. Existing resources are left as they are.
 
 set -euo pipefail
 
@@ -29,7 +29,7 @@ if [ "${1:-}" = "--apply" ]; then
 fi
 
 SUFFIX="Develop"
-EXPECTED_ACCOUNT="${EXPECTED_ACCOUNT:-232283333863}"
+EXPECTED_ACCOUNT="${EXPECTED_ACCOUNT:-}"
 # P2P scenarios run on the orchestrator's rolling runner jobs. Storage scenarios run on one cron-triggered job, a
 # copy of webrtc-storage-canary-runner with SDK_TRACK=develop.
 ROLLING_JOBS=("webrtc-canary-runner-0" "webrtc-canary-runner-1")
@@ -117,8 +117,12 @@ setup_storage() {
 export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-us-west-2}"
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 echo "Profile: ${AWS_PROFILE:-<default chain>}, account: ${ACCOUNT}, region: ${AWS_REGION:-$AWS_DEFAULT_REGION}"
-if [ "$ACCOUNT" != "$EXPECTED_ACCOUNT" ]; then
-    echo "ERROR: these credentials are for account ${ACCOUNT}, expected ${EXPECTED_ACCOUNT}. Set AWS_PROFILE, or EXPECTED_ACCOUNT."
+if [ "$APPLY" = true ] && [ -z "$EXPECTED_ACCOUNT" ]; then
+    echo "ERROR: --apply needs EXPECTED_ACCOUNT=<canary account id>, so resources are never created in the wrong account."
+    exit 1
+fi
+if [ -n "$EXPECTED_ACCOUNT" ] && [ "$ACCOUNT" != "$EXPECTED_ACCOUNT" ]; then
+    echo "ERROR: these credentials are for account ${ACCOUNT}, expected ${EXPECTED_ACCOUNT}. Check AWS_PROFILE."
     exit 1
 fi
 [ "$APPLY" = true ] || echo "Dry run. Pass --apply to create resources."

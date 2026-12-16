@@ -214,8 +214,8 @@ Storage scenarios: `storage_runner.groovy` jobs are cron-triggered and take thei
 
 To change the build itself, pass extra cmake arguments, for example `-DUSE_AWS_LC=ON` to build webrtc-c with AWS-LC. On the orchestrator, set `RELEASE_EXTRA_CMAKE_ARGS` or `DEVELOP_EXTRA_CMAKE_ARGS` for that track's scenarios. On a storage job, release or develop, set `EXTRA_CMAKE_ARGS`. Only `-D<NAME>=<value>` entries separated by spaces are accepted. A change rebuilds the storage master. Some arguments do not fit every scenario. For example, `-DUSE_AWS_LC=ON` fails the MbedTLS scenarios because webrtc-c does not allow both.
 
-Before the first develop run, create the develop IoT things and storage streams once with `scripts/setup-develop-track.sh` (dry run by default, `--apply` to create). Pick the canary account with `AWS_PROFILE`, for example `AWS_PROFILE=canary-admin ./setup-develop-track.sh --apply`. The script stops if the credentials belong to another account.
+Before the first develop run, create the develop IoT things and storage streams once with `scripts/setup-develop-track.sh` (dry run by default, `--apply` to create). Pick the canary account with `AWS_PROFILE` and confirm it with `EXPECTED_ACCOUNT`, for example `AWS_PROFILE=canary-admin EXPECTED_ACCOUNT=<account id> ./setup-develop-track.sh --apply`. The script stops if the credentials belong to another account.
 
 To build a specific ref locally, pass it to CMake: `cmake .. -DKVS_WEBRTC_C_REF=develop`.
 
-`dashboards/webrtc-c-develop-dashboard.json` is a CloudWatch dashboard body with the WebRTC C SDK and Storage WebRTC C SDK graphs of the KVS SDK Diagnose Dashboard wiki page, pointed at the develop labels.
+`dashboards/webrtc-c-develop-dashboard.json` is a CloudWatch dashboard body with the WebRTC C SDK and Storage WebRTC C SDK graphs, pointed at the develop labels.
