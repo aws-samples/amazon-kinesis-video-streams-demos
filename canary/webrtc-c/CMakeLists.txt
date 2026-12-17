@@ -25,6 +25,13 @@ FetchContent_Declare(
   GIT_TAG        1.11.217
 )
 
+# The AWS SDK for C++ below only sends the canary's metrics and logs. Every part of it must use the same
+# crypto library, the system OpenSSL, whatever crypto library webrtc-c is built with. webrtc-c's configure
+# prepends its dependency folder to PKG_CONFIG_PATH, so remember the caller's value before it runs.
+set(CANARY_PKG_CONFIG_PATH_BEFORE_WEBRTC "$ENV{PKG_CONFIG_PATH}")
+# FindOpenSSL and pkg-config cache entries. webrtc-c's lookups leave them behind for later find_package() calls.
+set(CANARY_OPENSSL_CACHE_REGEX "^(OPENSSL_|_OPENSSL_|__pkg_config_checked__OPENSSL$|pkgcfg_lib__OPENSSL_)")
+
 FetchContent_GetProperties(webrtc)
 if(NOT webrtc_POPULATED)
   FetchContent_Populate(webrtc)
@@ -41,6 +48,50 @@ if(NOT webrtc_POPULATED)
   add_subdirectory(${webrtc_SOURCE_DIR} ${webrtc_BINARY_DIR} EXCLUDE_FROM_ALL)
 endif()
 
+# Print the crypto library webrtc-c resolved to, whatever extra cmake arguments the run passed.
+if(USE_AWS_LC AND USE_AWS_LC_FIPS)
+  set(CANARY_WEBRTC_CRYPTO "AWS-LC FIPS, ${AWSLC_CRYPTO_LIBRARY}")
+elseif(USE_AWS_LC)
+  set(CANARY_WEBRTC_CRYPTO "AWS-LC, ${AWSLC_CRYPTO_LIBRARY}")
+elseif(CANARY_USE_MBEDTLS)
+  set(CANARY_WEBRTC_CRYPTO "mbedTLS")
+else()
+  set(CANARY_WEBRTC_CRYPTO "OpenSSL, ${OPENSSL_CRYPTO_LIBRARY}")
+endif()
+message(STATUS "Canary crypto: webrtc-c uses ${CANARY_WEBRTC_CRYPTO}")
+
+# Give the AWS SDK a clean OpenSSL lookup. Without it, aws-c-cal (the SDK's crypto layer) finds webrtc-c's crypto
+# library while the SDK core and s2n find the system OpenSSL, and the canary crashes in Aws::InitAPI. webrtc-c's
+# cache entries are saved here and put back after the SDK is configured, so that a re-run of cmake gives webrtc-c
+# the same results as the first run.
+function(canary_clear_openssl_cache)
+  get_cmake_property(cache_vars CACHE_VARIABLES)
+  foreach(var IN LISTS cache_vars)
+    if(var MATCHES "${CANARY_OPENSSL_CACHE_REGEX}")
+      unset(${var} CACHE)
+    endif()
+  endforeach()
+endfunction()
+
+get_cmake_property(CANARY_CACHE_VARIABLES CACHE_VARIABLES)
+set(CANARY_SAVED_OPENSSL_CACHE "")
+foreach(CANARY_VAR IN LISTS CANARY_CACHE_VARIABLES)
+  if(CANARY_VAR MATCHES "${CANARY_OPENSSL_CACHE_REGEX}")
+    get_property(CANARY_SAVED_${CANARY_VAR}_TYPE CACHE ${CANARY_VAR} PROPERTY TYPE)
+    get_property(CANARY_SAVED_${CANARY_VAR}_VALUE CACHE ${CANARY_VAR} PROPERTY VALUE)
+    if(CANARY_SAVED_${CANARY_VAR}_TYPE STREQUAL "" OR CANARY_SAVED_${CANARY_VAR}_TYPE STREQUAL "UNINITIALIZED")
+      set(CANARY_SAVED_${CANARY_VAR}_TYPE STRING)
+    endif()
+    list(APPEND CANARY_SAVED_OPENSSL_CACHE ${CANARY_VAR})
+  endif()
+endforeach()
+canary_clear_openssl_cache()
+if(CANARY_PKG_CONFIG_PATH_BEFORE_WEBRTC STREQUAL "")
+  unset(ENV{PKG_CONFIG_PATH})
+else()
+  set(ENV{PKG_CONFIG_PATH} "${CANARY_PKG_CONFIG_PATH_BEFORE_WEBRTC}")
+endif()
+
 FetchContent_GetProperties(cloudwatch)
 if(NOT cloudwatch_POPULATED)
   FetchContent_Populate(cloudwatch)
@@ -52,6 +103,36 @@ if(NOT cloudwatch_POPULATED)
   set(CMAKE_CXX_FLAGS "-Wno-error=deprecated-declarations")
   add_subdirectory(${cloudwatch_SOURCE_DIR} ${cloudwatch_BINARY_DIR} EXCLUDE_FROM_ALL)
 endif()
+
+# Stop if the parts of the AWS SDK still found different crypto libraries. aws-c-cal records its lookup in the
+# FindOpenSSL cache entries. The SDK core and s2n record theirs in the crypto_* entries.
+if(crypto_SHARED_LIBRARY)
+  set(CANARY_SDK_CRYPTO_LIBRARY "${crypto_SHARED_LIBRARY}")
+else()
+  set(CANARY_SDK_CRYPTO_LIBRARY "${crypto_STATIC_LIBRARY}")
+endif()
+message(STATUS "Canary crypto: AWS SDK aws-c-cal uses ${OPENSSL_INCLUDE_DIR}, ${OPENSSL_CRYPTO_LIBRARY}")
+message(STATUS "Canary crypto: AWS SDK core and s2n use ${crypto_INCLUDE_DIR}, ${CANARY_SDK_CRYPTO_LIBRARY}")
+if(OPENSSL_INCLUDE_DIR AND OPENSSL_CRYPTO_LIBRARY AND crypto_INCLUDE_DIR AND CANARY_SDK_CRYPTO_LIBRARY)
+  get_filename_component(CANARY_CAL_INCLUDE "${OPENSSL_INCLUDE_DIR}" REALPATH)
+  get_filename_component(CANARY_SDK_INCLUDE "${crypto_INCLUDE_DIR}" REALPATH)
+  get_filename_component(CANARY_CAL_LIB_DIR "${OPENSSL_CRYPTO_LIBRARY}" DIRECTORY)
+  get_filename_component(CANARY_SDK_LIB_DIR "${CANARY_SDK_CRYPTO_LIBRARY}" DIRECTORY)
+  get_filename_component(CANARY_CAL_LIB_DIR "${CANARY_CAL_LIB_DIR}" REALPATH)
+  get_filename_component(CANARY_SDK_LIB_DIR "${CANARY_SDK_LIB_DIR}" REALPATH)
+  if(NOT CANARY_CAL_INCLUDE STREQUAL CANARY_SDK_INCLUDE OR NOT CANARY_CAL_LIB_DIR STREQUAL CANARY_SDK_LIB_DIR)
+    message(FATAL_ERROR
+      "The AWS SDK for C++ found two crypto libraries. aws-c-cal uses ${OPENSSL_INCLUDE_DIR} and "
+      "${OPENSSL_CRYPTO_LIBRARY}. The SDK core and s2n use ${crypto_INCLUDE_DIR} and "
+      "${CANARY_SDK_CRYPTO_LIBRARY}. The canary would crash in Aws::InitAPI. Check what sets OpenSSL paths "
+      "or PKG_CONFIG_PATH before add_subdirectory(cloudwatch).")
+  endif()
+endif()
+
+canary_clear_openssl_cache()
+foreach(CANARY_VAR IN LISTS CANARY_SAVED_OPENSSL_CACHE)
+  set(${CANARY_VAR} "${CANARY_SAVED_${CANARY_VAR}_VALUE}" CACHE ${CANARY_SAVED_${CANARY_VAR}_TYPE} "" FORCE)
+endforeach()
 
 # pass ca cert location to sdk
 add_definitions(-DKVS_CA_CERT_PATH="${CMAKE_SOURCE_DIR}/certs/cert.pem")
