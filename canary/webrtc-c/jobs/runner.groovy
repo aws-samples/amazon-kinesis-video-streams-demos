@@ -35,6 +35,41 @@ def extraCmakeArgs() {
     return args ? args.split(/\s+/).join(' ') : ''
 }
 
+// Scenario parameters every run needs. A run started by hand with the defaults has them all empty, fails within a
+// second, and would reschedule itself with the same empty values in a tight loop.
+REQUIRED_PARAMS = ['RUNNER_LABEL', 'SCENARIO_LABEL', 'MASTER_NODE_LABEL', 'VIEWER_NODE_LABEL', 'GIT_URL', 'GIT_HASH',
+                   'DURATION_IN_SECONDS', 'LOG_GROUP_NAME']
+DEVELOP_LABEL_SUFFIX = 'Develop'
+
+// Problems that make this run, and every reschedule of it, wrong. An empty list means the parameters are usable.
+def paramProblems() {
+    def problems = []
+    for (def name in REQUIRED_PARAMS) {
+        if (!params[name]?.toString()?.trim()) {
+            problems << "${name} is empty"
+        }
+    }
+    if (!isValidGitRef(webrtcRef())) {
+        problems << "invalid WEBRTC_C_REF '${webrtcRef()}'"
+    }
+    if (!isValidCmakeArgs(params.EXTRA_CMAKE_ARGS)) {
+        problems << "invalid EXTRA_CMAKE_ARGS '${params.EXTRA_CMAKE_ARGS}', use -D<NAME>=<value> entries separated by spaces"
+    }
+    // A Develop label on the release track, or the reverse, writes into the other track's channels and metrics.
+    // This is what a build gets when Jenkins drops SDK_TRACK because the job does not declare it yet.
+    def label = params.RUNNER_LABEL?.toString() ?: ''
+    if (label && label.endsWith(DEVELOP_LABEL_SUFFIX) != (sdkTrack() == 'develop')) {
+        problems << "RUNNER_LABEL '${label}' does not match SDK_TRACK '${sdkTrack()}'"
+    }
+    return problems
+}
+
+// Seconds to wait before a failed run reschedules itself. 60 when MIN_RETRY_DELAY_IN_SECONDS is empty or not a number.
+def retryDelaySeconds() {
+    def value = params.MIN_RETRY_DELAY_IN_SECONDS?.toString()?.trim()
+    return (value ==~ /\d+/) ? value.toInteger() : 60
+}
+
 def buildWebRTCProject(useMbedTLS, thing_prefix) {
     echo 'Flag set to ' + useMbedTLS
     checkout([$class: 'GitSCM', branches: [[name: params.GIT_HASH ]],
@@ -205,11 +240,9 @@ pipeline {
         stage('Validate parameters') {
             steps {
                 script {
-                    if (!isValidGitRef(webrtcRef())) {
-                        error "Invalid WEBRTC_C_REF '${webrtcRef()}'"
-                    }
-                    if (!isValidCmakeArgs(params.EXTRA_CMAKE_ARGS)) {
-                        error "Invalid EXTRA_CMAKE_ARGS '${params.EXTRA_CMAKE_ARGS}'. Use -D<NAME>=<value> entries separated by spaces."
+                    def problems = paramProblems()
+                    if (problems) {
+                        error "Invalid parameters: ${problems.join('; ')}. Runners are started by webrtc-canary-orchestrator, not by hand."
                     }
                 }
             }
@@ -312,7 +345,7 @@ pipeline {
             }
 
             steps {
-                sleep Math.max(0, params.MIN_RETRY_DELAY_IN_SECONDS.toInteger() - currentBuild.duration.intdiv(1000))
+                sleep Math.max(0, retryDelaySeconds() - currentBuild.duration.intdiv(1000))
             }
         }
 
@@ -325,8 +358,8 @@ pipeline {
 
                 if (currentBuild.result == 'ABORTED') {
                     echo "Build was aborted, skipping reschedule"
-                } else if (!isValidGitRef(webrtcRef()) || !isValidCmakeArgs(params.EXTRA_CMAKE_ARGS)) {
-                    echo "Invalid WEBRTC_C_REF or EXTRA_CMAKE_ARGS, skipping reschedule"
+                } else if (paramProblems()) {
+                    echo "Invalid parameters (${paramProblems().join('; ')}), skipping reschedule"
                 } else {
                     def rescheduleParams = [
                       string(name: 'AWS_DEFAULT_REGION', value: params.AWS_DEFAULT_REGION),
