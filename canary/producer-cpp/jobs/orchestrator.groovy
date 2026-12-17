@@ -57,9 +57,16 @@ def developRef(paramName) {
     return params[paramName]?.trim() ?: "develop"
 }
 
+// Extra cmake arguments for a track. The develop track builds on Producer C's AWS-LC backend by default: an
+// empty or unset DEVELOP_EXTRA_CMAKE_ARGS means -DUSE_AWS_LC=ON (see canary/producer-cpp/CMakeLists.txt). To build
+// the develop track on OpenSSL, for example for a Producer C ref without the AWS-LC backend, pass
+// -DUSE_AWS_LC=OFF. Other arguments replace the default, so keep -DUSE_AWS_LC=ON next to them. The release track
+// has no default.
 def extraCmakeArgsForTrack(track) {
-    def args = track == "develop" ? params.DEVELOP_EXTRA_CMAKE_ARGS : params.RELEASE_EXTRA_CMAKE_ARGS
-    return args?.trim() ?: ""
+    if (track == "develop") {
+        return params.DEVELOP_EXTRA_CMAKE_ARGS?.trim() ?: "-DUSE_AWS_LC=ON"
+    }
+    return params.RELEASE_EXTRA_CMAKE_ARGS?.trim() ?: ""
 }
 
 // Same rule as the runner: only -D<NAME>=<value> entries made of safe characters, because the runner puts the
@@ -102,7 +109,7 @@ pipeline {
 
     parameters {
         string(name: 'RELEASE_EXTRA_CMAKE_ARGS', defaultValue: '', description: 'Extra cmake arguments for every release job, -D<NAME>=<value> entries separated by spaces.')
-        string(name: 'DEVELOP_EXTRA_CMAKE_ARGS', defaultValue: '', description: 'Extra cmake arguments for every develop job, -D<NAME>=<value> entries separated by spaces.')
+        string(name: 'DEVELOP_EXTRA_CMAKE_ARGS', defaultValue: '-DUSE_AWS_LC=ON', description: 'Extra cmake arguments for every develop job, -D<NAME>=<value> entries separated by spaces. Empty means -DUSE_AWS_LC=ON, the AWS-LC build; keep it when adding other arguments. Use -DUSE_AWS_LC=OFF to build on OpenSSL.')
         string(name: 'PIC_DEVELOP_REF', defaultValue: 'develop', description: 'amazon-kinesis-video-streams-pic branch, tag or SHA for the develop track')
         string(name: 'PRODUCER_C_DEVELOP_REF', defaultValue: 'develop', description: 'amazon-kinesis-video-streams-producer-c branch, tag or SHA for the develop track')
         string(name: 'PRODUCER_CPP_DEVELOP_REF', defaultValue: 'develop', description: 'amazon-kinesis-video-streams-producer-sdk-cpp branch, tag or SHA for the develop track')
