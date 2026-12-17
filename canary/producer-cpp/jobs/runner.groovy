@@ -58,6 +58,7 @@ def extraCmakeArgs(params) {
 }
 
 def buildProducer(params) {
+  // cert_setup.sh runs with AWS_PROFILE=default: it uses the node's default AWS profile, as before, not the STS credentials exported in this build.
   // A develop-track build always starts from a clean build dir so FetchContent re-resolves the branch heads
   // instead of reusing the SDK sources cached by the previous iteration.
   def cleanBuildDir = params.KVS_SDK_TRACK == 'develop' ? 'rm -rf build &&' : ''
@@ -82,7 +83,7 @@ def buildProducer(params) {
   sh  """
     cd ./canary/producer-cpp/scripts &&
     chmod a+x cert_setup.sh &&
-    ./cert_setup.sh ${iotPrefix(params)} &&
+    AWS_PROFILE=default ./cert_setup.sh ${iotPrefix(params)} &&
     cd .. &&
     ${cleanBuildDir}
     ${wipeStaleRelease}
