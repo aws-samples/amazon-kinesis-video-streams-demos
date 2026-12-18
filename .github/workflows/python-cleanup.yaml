@@ -36,6 +36,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Run unit tests
+        working-directory: ./python/cleanup
+        run: |
+          python -m unittest -v -b test_kvs_cleanup
+
       - name: Setup credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:

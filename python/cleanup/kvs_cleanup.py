@@ -16,6 +16,10 @@ SLEEP_DURATION_MS = 1 / MAX_REQUESTS_PER_SEC
 MAX_REQUESTS_UPDATE_MEDIA_STORAGE_CONFIGURATION = 5
 SLEEP_DURATION_MS_UPDATE_MEDIA_STORAGE_CONFIGURATION = 1 / MAX_REQUESTS_UPDATE_MEDIA_STORAGE_CONFIGURATION
 
+# Two cleanup runs at once can collide on the same resource. If the other run already deleted it
+# (ResourceNotFoundException) or is deleting it (VersionMismatchException), skip it.
+SKIP_DELETE_ERROR_CODES = ('ResourceNotFoundException', 'VersionMismatchException')
+
 # Create a Kinesis Video client
 client = boto3.client('kinesisvideo')
 
@@ -71,6 +75,10 @@ def delete_old_test_streams(stream_regex: str, dry_run: bool, time_threshold):
                                 # Try again when rate limited
                                 sleep(SLEEP_DURATION_MS * (attempt + 1))
                                 continue
+                            elif e.response['Error']['Code'] in SKIP_DELETE_ERROR_CODES:
+                                print(f"Skipping stream: {stream_arn} (handled by another cleanup run)")
+                                success = True
+                                break
                             elif (e.response['Error']['Code'] == 'ResourceInUseException' and
                                   'Disable MediaStorageConfiguration to delete the stream' in e.response['Error'][
                                       'Message']):
@@ -142,6 +150,10 @@ def delete_old_test_channels(channel_regex: str, dry_run: bool, time_threshold):
                                 # Try again when rate limited
                                 sleep(SLEEP_DURATION_MS * (attempt + 1))
                                 continue
+                            elif e.response['Error']['Code'] in SKIP_DELETE_ERROR_CODES:
+                                print(f"Skipping channel: {channel_arn} (handled by another cleanup run)")
+                                success = True
+                                break
                             elif (e.response['Error']['Code'] == 'ResourceInUseException' and
                                   'Disable MediaStorageConfiguration to delete the channel' in e.response['Error'][
                                       'Message']):
