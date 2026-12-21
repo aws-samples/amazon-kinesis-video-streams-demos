@@ -30,3 +30,11 @@ All of these are optional.
 ```shell
 python3 ./kvs_cleanup.py --dry-run
 ```
+
+## Tests
+
+The unit tests use a stubbed client. They make no AWS calls and need no credentials.
+
+```shell
+python3 -m unittest -v test_kvs_cleanup
+```
