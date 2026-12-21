@@ -52,10 +52,8 @@ def stream(suffix):
 
 CHANNEL_A = channel('AAAAAAAAAAAAAAAA')
 CHANNEL_B = channel('BBBBBBBBBBBBBBBB')
-CHANNEL_C = channel('CCCCCCCCCCCCCCCC')
 STREAM_A = stream('a' * 32)
 STREAM_B = stream('b' * 32)
-STREAM_C = stream('c' * 32)
 
 
 class KvsCleanupTest(unittest.TestCase):
@@ -86,34 +84,62 @@ class KvsCleanupTest(unittest.TestCase):
     def list_streams(self, *streams):
         self.stubber.add_response('list_streams', {'StreamInfoList': list(streams)}, {'MaxResults': 1000})
 
-    def delete_stream(self, info, error_code=None):
+    def delete_stream(self, info, error_code=None, message=''):
         params = {'StreamARN': info['StreamARN'], 'CurrentVersion': info['Version']}
         if error_code:
             self.stubber.add_client_error('delete_stream', service_error_code=error_code,
-                                          expected_params=params)
+                                          service_message=message, expected_params=params)
         else:
             self.stubber.add_response('delete_stream', {}, params)
 
-    def test_channel_deleted_by_another_run_is_skipped(self):
-        # Another run deleted channel A and is deleting channel B. Channel C is still deleted.
-        self.list_channels(CHANNEL_A, CHANNEL_B, CHANNEL_C)
-        self.delete_channel(CHANNEL_A, 'ResourceNotFoundException')
-        self.delete_channel(CHANNEL_B, 'VersionMismatchException')
-        self.delete_channel(CHANNEL_C)
+    def assert_channel_collision_stops_the_run(self, error_code):
+        # Another run already deleted channel A, or is deleting it. The run stops before channel B.
+        self.list_channels(CHANNEL_A, CHANNEL_B)
+        self.delete_channel(CHANNEL_A, error_code)
 
-        total, deleted = kvs_cleanup.delete_old_test_channels(CHANNEL_REGEX, False, TIME_THRESHOLD)
+        with self.assertRaises(kvs_cleanup.AnotherRunIsCleaningUp):
+            kvs_cleanup.delete_old_test_channels(CHANNEL_REGEX, False, TIME_THRESHOLD)
 
-        self.assertEqual((total, deleted), (3, 1))
+    def assert_stream_collision_stops_the_run(self, error_code, message=''):
+        self.list_streams(STREAM_A, STREAM_B)
+        self.delete_stream(STREAM_A, error_code, message)
 
-    def test_stream_deleted_by_another_run_is_skipped(self):
-        self.list_streams(STREAM_A, STREAM_B, STREAM_C)
-        self.delete_stream(STREAM_A, 'ResourceNotFoundException')
-        self.delete_stream(STREAM_B, 'VersionMismatchException')
-        self.delete_stream(STREAM_C)
+        with self.assertRaises(kvs_cleanup.AnotherRunIsCleaningUp):
+            kvs_cleanup.delete_old_test_streams(STREAM_REGEX, False, TIME_THRESHOLD)
 
-        total, deleted = kvs_cleanup.delete_old_test_streams(STREAM_REGEX, False, TIME_THRESHOLD)
+    def test_channel_already_deleted_stops_the_run(self):
+        self.assert_channel_collision_stops_the_run('ResourceNotFoundException')
 
-        self.assertEqual((total, deleted), (3, 1))
+    def test_channel_being_deleted_stops_the_run(self):
+        self.assert_channel_collision_stops_the_run('VersionMismatchException')
+
+    def test_stream_already_deleted_stops_the_run(self):
+        self.assert_stream_collision_stops_the_run('ResourceNotFoundException')
+
+    def test_stream_being_deleted_stops_the_run(self):
+        self.assert_stream_collision_stops_the_run('VersionMismatchException')
+
+    def test_stream_deleted_at_the_same_moment_stops_the_run(self):
+        self.assert_stream_collision_stops_the_run('ResourceInUseException', 'The requested stream is not active.')
+
+    def test_main_stops_cleanly_when_another_run_is_cleaning_up(self):
+        # A collision on a stream ends the run with no error, and leaves the channels to the other run.
+        with mock.patch.object(kvs_cleanup, 'delete_old_test_streams',
+                               side_effect=kvs_cleanup.AnotherRunIsCleaningUp('stream')), \
+                mock.patch.object(kvs_cleanup, 'delete_old_test_channels') as delete_channels, \
+                mock.patch('sys.argv', ['kvs_cleanup.py']):
+            kvs_cleanup.main()
+
+        delete_channels.assert_not_called()
+
+    def test_main_stops_cleanly_on_a_channel_collision(self):
+        with mock.patch.object(kvs_cleanup, 'delete_old_test_streams', return_value=(0, 0)), \
+                mock.patch.object(kvs_cleanup, 'delete_old_test_channels',
+                                  side_effect=kvs_cleanup.AnotherRunIsCleaningUp('channel')) as delete_channels, \
+                mock.patch('sys.argv', ['kvs_cleanup.py']):
+            kvs_cleanup.main()
+
+        delete_channels.assert_called_once()
 
     def test_other_channel_delete_errors_still_fail(self):
         self.list_channels(CHANNEL_A)
@@ -132,6 +158,15 @@ class KvsCleanupTest(unittest.TestCase):
             kvs_cleanup.delete_old_test_streams(STREAM_REGEX, False, TIME_THRESHOLD)
 
         self.assertEqual(context.exception.response['Error']['Code'], 'NotAuthorizedException')
+
+    def test_stream_in_use_for_another_reason_still_fails(self):
+        self.list_streams(STREAM_A)
+        self.delete_stream(STREAM_A, 'ResourceInUseException', 'Some other reason')
+
+        with self.assertRaises(botocore.exceptions.ClientError) as context:
+            kvs_cleanup.delete_old_test_streams(STREAM_REGEX, False, TIME_THRESHOLD)
+
+        self.assertEqual(context.exception.response['Error']['Code'], 'ResourceInUseException')
 
     def test_channel_delete_retries_when_rate_limited(self):
         self.list_channels(CHANNEL_A)
