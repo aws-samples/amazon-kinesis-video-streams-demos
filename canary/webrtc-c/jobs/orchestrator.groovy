@@ -2,7 +2,7 @@ import jenkins.model.*
 
 RUNNER_JOB_NAME_PREFIX = "webrtc-canary-runner"
 
-// SDK tracks. Every scenario runs once per track.
+// SDK tracks. Every entry of SCENARIOS runs once on each track, so a new scenario is one SCENARIOS entry.
 //   release  builds webrtc-c RELEASE_WEBRTC_C_REF. Labels are unchanged, so the existing dashboards keep working.
 //   develop  builds webrtc-c from the WEBRTC_DEVELOP_REF build parameter (default develop). Labels get
 //            DEVELOP_LABEL_SUFFIX, so the track has its own channels, IoT things and metric dimensions.
@@ -10,6 +10,10 @@ SDK_TRACKS = ["release", "develop"]
 RELEASE_WEBRTC_C_REF = "main"
 DEFAULT_WEBRTC_DEVELOP_REF = "develop"
 DEVELOP_LABEL_SUFFIX = "Develop"
+// Crypto libraries a scenario can build webrtc-c with. The runner passes the choice to the canary's cmake as
+// CANARY_USE_<LIBRARY>. On a webrtc-c ref without that library, for example AWS_LC on a release from before
+// AWS-LC support, the canary stops at configure and names the ref.
+CRYPTO_LIBRARIES = ["OPENSSL", "MBEDTLS", "AWS_LC"]
 PERIODIC_DURATION_IN_SECONDS = 90
 PERIODIC_PROFILING_DURATION_IN_SECONDS = 90
 LONG_RUNNING_DURATION_IN_SECONDS = 0
@@ -24,6 +28,121 @@ COMMON_PARAMS = [
     string(name: 'MIN_RETRY_DELAY_IN_SECONDS', value: MIN_RETRY_DELAY_IN_SECONDS.toString()),
     string(name: 'GIT_URL', value: GIT_URL),
     string(name: 'LOG_GROUP_NAME', value: "WebrtcSDK"),
+]
+
+// Every canary scenario. runnerLabel names the channel, IoT thing and log streams. scenarioLabel is the CloudWatch
+// label dimension. cryptoLibrary is one of CRYPTO_LIBRARIES. params are the scenario's other runner parameters.
+// The orchestrator starts each entry on every SDK track. There is no per-scenario track list.
+SCENARIOS = [
+    [runnerLabel: "WebrtcPeriodicOpenSSL", scenarioLabel: "OpenSSLPeriodic", cryptoLibrary: "OPENSSL", params: [
+        booleanParam(name: 'USE_TURN', value: true),
+        booleanParam(name: 'FORCE_TURN', value: true),
+        booleanParam(name: 'TRICKLE_ICE', value: true),
+        booleanParam(name: 'USE_IOT', value: true),
+        string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
+        string(name: 'MASTER_NODE_LABEL', value: "openssl-master"),
+        string(name: 'VIEWER_NODE_LABEL', value: "openssl-viewer"),
+    ]],
+    // The OpenSSL periodic scenario with webrtc-c built on AWS-LC, so the two compare directly.
+    [runnerLabel: "WebrtcPeriodicAwsLc", scenarioLabel: "AwsLcPeriodic", cryptoLibrary: "AWS_LC", params: [
+        booleanParam(name: 'USE_TURN', value: true),
+        booleanParam(name: 'FORCE_TURN', value: true),
+        booleanParam(name: 'TRICKLE_ICE', value: true),
+        booleanParam(name: 'USE_IOT', value: true),
+        string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
+        string(name: 'MASTER_NODE_LABEL', value: "openssl-master"),
+        string(name: 'VIEWER_NODE_LABEL', value: "openssl-viewer"),
+    ]],
+    [runnerLabel: "WebrtcLongRunningOpenSSL", scenarioLabel: "WebrtcLongRunning", cryptoLibrary: "OPENSSL", params: [
+        booleanParam(name: 'USE_TURN', value: true),
+        booleanParam(name: 'TRICKLE_ICE', value: true),
+        booleanParam(name: 'USE_IOT', value: true),
+        string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
+        string(name: 'MASTER_NODE_LABEL', value: "openssl-master"),
+        string(name: 'VIEWER_NODE_LABEL', value: "openssl-viewer"),
+    ]],
+    [runnerLabel: "WebrtcPeriodicStaticMbedTLS", scenarioLabel: "MbedTLSPeriodic", cryptoLibrary: "MBEDTLS", params: [
+        booleanParam(name: 'USE_TURN', value: true),
+        booleanParam(name: 'FORCE_TURN', value: true),
+        booleanParam(name: 'TRICKLE_ICE', value: true),
+        booleanParam(name: 'USE_IOT', value: false),
+        string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
+        string(name: 'MASTER_NODE_LABEL', value: "mbedtls-master"),
+        string(name: 'VIEWER_NODE_LABEL', value: "mbedtls-viewer"),
+    ]],
+    [runnerLabel: "WebrtcLongRunningStaticMbedTLS", scenarioLabel: "WebrtcLongRunning", cryptoLibrary: "MBEDTLS", params: [
+        booleanParam(name: 'USE_TURN', value: true),
+        booleanParam(name: 'FORCE_TURN', value: true),
+        booleanParam(name: 'TRICKLE_ICE', value: true),
+        booleanParam(name: 'USE_IOT', value: false),
+        string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
+        string(name: 'MASTER_NODE_LABEL', value: "mbedtls-master"),
+        string(name: 'VIEWER_NODE_LABEL', value: "mbedtls-viewer"),
+    ]],
+    [runnerLabel: "WebrtcPeriodicOpenSSL-H265", scenarioLabel: "OpenSSLPeriodic-H265", cryptoLibrary: "OPENSSL", params: [
+        booleanParam(name: 'USE_TURN', value: true),
+        booleanParam(name: 'FORCE_TURN', value: true),
+        booleanParam(name: 'TRICKLE_ICE', value: true),
+        booleanParam(name: 'USE_IOT', value: true),
+        string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
+        string(name: 'VIDEO_CODEC', value: "h265"),
+        string(name: 'MASTER_NODE_LABEL', value: "openssl-h265-master"),
+        string(name: 'VIEWER_NODE_LABEL', value: "openssl-h265-viewer"),
+    ]],
+    [runnerLabel: "WebrtcLongRunningOpenSSL-H265", scenarioLabel: "WebrtcLongRunning-H265", cryptoLibrary: "OPENSSL", params: [
+        booleanParam(name: 'USE_TURN', value: true),
+        booleanParam(name: 'TRICKLE_ICE', value: true),
+        booleanParam(name: 'USE_IOT', value: true),
+        string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
+        string(name: 'VIDEO_CODEC', value: "h265"),
+        string(name: 'MASTER_NODE_LABEL', value: "openssl-h265-master"),
+        string(name: 'VIEWER_NODE_LABEL', value: "openssl-h265-viewer"),
+    ]],
+    [runnerLabel: "WebrtcPeriodicStaticMbedTLS-H265", scenarioLabel: "MbedTLSPeriodic-H265", cryptoLibrary: "MBEDTLS", params: [
+        booleanParam(name: 'USE_TURN', value: true),
+        booleanParam(name: 'TRICKLE_ICE', value: true),
+        booleanParam(name: 'USE_IOT', value: false),
+        string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
+        string(name: 'VIDEO_CODEC', value: "h265"),
+        string(name: 'MASTER_NODE_LABEL', value: "mbedtls-h265-master"),
+        string(name: 'VIEWER_NODE_LABEL', value: "mbedtls-h265-viewer"),
+    ]],
+    [runnerLabel: "WebrtcLongRunningStaticMbedTLS-H265", scenarioLabel: "WebrtcLongRunning-H265", cryptoLibrary: "MBEDTLS", params: [
+        booleanParam(name: 'USE_TURN', value: true),
+        booleanParam(name: 'TRICKLE_ICE', value: true),
+        booleanParam(name: 'USE_IOT', value: false),
+        string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
+        string(name: 'VIDEO_CODEC', value: "h265"),
+        string(name: 'MASTER_NODE_LABEL', value: "mbedtls-h265-master"),
+        string(name: 'VIEWER_NODE_LABEL', value: "mbedtls-h265-viewer"),
+    ]],
+    [runnerLabel: "SignalingStaticPeriodic", scenarioLabel: "SignalingPeriodic", cryptoLibrary: "OPENSSL", params: [
+        booleanParam(name: 'IS_SIGNALING', value: true),
+        booleanParam(name: 'USE_IOT', value: false),
+        string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
+        string(name: 'MASTER_NODE_LABEL', value: "signaling"),
+        // TODO: should not need viewer node label for signaling. If not set, Jenkins pipeline will crash
+        //       because it's used to defined an agent
+        string(name: 'VIEWER_NODE_LABEL', value: "signaling"),
+    ]],
+    [runnerLabel: "SignalingLongRunning", scenarioLabel: "SignalingLongRunning", cryptoLibrary: "OPENSSL", params: [
+        booleanParam(name: 'IS_SIGNALING', value: true),
+        booleanParam(name: 'USE_IOT', value: true),
+        string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
+        string(name: 'MASTER_NODE_LABEL', value: "signaling"),
+        // TODO: should not need viewer node label for signaling. If not set, Jenkins pipeline will crash
+        //       because it's used to defined an agent
+        string(name: 'VIEWER_NODE_LABEL', value: "signaling"),
+    ]],
+    [runnerLabel: "WebrtcPeriodicProfiling", scenarioLabel: "WebrtcProfiling", cryptoLibrary: "OPENSSL", params: [
+        booleanParam(name: 'USE_TURN', value: true),
+        booleanParam(name: 'TRICKLE_ICE', value: true),
+        booleanParam(name: 'USE_IOT', value: false),
+        booleanParam(name: 'IS_PROFILING', value: true),
+        string(name: 'DURATION_IN_SECONDS', value: PERIODIC_PROFILING_DURATION_IN_SECONDS.toString()),
+        string(name: 'MASTER_NODE_LABEL', value: "profiling"),
+        string(name: 'VIEWER_NODE_LABEL', value: "profiling"),
+    ]],
 ]
 
 def getJobLastBuildTimestamp(job) {
@@ -77,20 +196,32 @@ def isValidCmakeArgs(args) {
     return trimmed.split(/\s+/).every { it ==~ /-D[A-Za-z_][A-Za-z0-9_]*(:[A-Z]+)?=[A-Za-z0-9._\/+,:=@-]*/ }
 }
 
+// True when the arguments set a crypto library option, for example -DUSE_AWS_LC=ON. Each scenario picks its crypto
+// library, so a track-wide value would build scenarios with a library their label does not name.
+@NonCPS
+def setsCryptoLibrary(args) {
+    def trimmed = args?.trim()
+    if (!trimmed) {
+        return false
+    }
+    return !trimmed.split(/\s+/).every { !(it ==~ /-D(CANARY_)?USE_(OPENSSL|MBEDTLS|AWS_LC)[A-Z0-9_]*(:[A-Z]+)?=.*/) }
+}
+
 def webrtcRefForTrack(track) {
     return track == "develop" ? webrtcDevelopRef() : RELEASE_WEBRTC_C_REF
 }
 
-// Starts one scenario on one track. The develop track appends DEVELOP_LABEL_SUFFIX to RUNNER_LABEL and
+// Starts one SCENARIOS entry on one track. The develop track appends DEVELOP_LABEL_SUFFIX to RUNNER_LABEL and
 // SCENARIO_LABEL. The runner derives the channel, IoT thing and log stream names from RUNNER_LABEL, and the
 // CloudWatch label dimension from SCENARIO_LABEL, so the two tracks never share resources or metrics.
-def spawnScenario(job, track, runnerLabel, scenarioLabel, scenarioParams) {
+def spawnScenario(job, track, scenario) {
     def suffix = track == "develop" ? DEVELOP_LABEL_SUFFIX : ""
     build(
         job: job,
-        parameters: COMMON_PARAMS + scenarioParams + [
-            string(name: 'RUNNER_LABEL', value: runnerLabel + suffix),
-            string(name: 'SCENARIO_LABEL', value: scenarioLabel + suffix),
+        parameters: COMMON_PARAMS + scenario.params + [
+            string(name: 'RUNNER_LABEL', value: scenario.runnerLabel + suffix),
+            string(name: 'SCENARIO_LABEL', value: scenario.scenarioLabel + suffix),
+            string(name: 'CRYPTO_LIBRARY', value: scenario.cryptoLibrary),
             string(name: 'SDK_TRACK', value: track),
             string(name: 'WEBRTC_C_REF', value: webrtcRefForTrack(track)),
             string(name: 'EXTRA_CMAKE_ARGS', value: extraCmakeArgsForTrack(track)),
@@ -115,9 +246,9 @@ pipeline {
         string(name: 'WEBRTC_DEVELOP_REF', defaultValue: DEFAULT_WEBRTC_DEVELOP_REF,
                description: 'webrtc-c branch, tag or SHA for the develop track, for example a feature branch. The release track always builds ' + RELEASE_WEBRTC_C_REF + '.')
         string(name: 'RELEASE_EXTRA_CMAKE_ARGS', defaultValue: '',
-               description: 'Extra cmake arguments for every release scenario, -D<NAME>=<value> entries separated by spaces, for example -DUSE_AWS_LC=ON.')
+               description: 'Extra cmake arguments for every release scenario, -D<NAME>=<value> entries separated by spaces. Not for the crypto library: each scenario picks it.')
         string(name: 'DEVELOP_EXTRA_CMAKE_ARGS', defaultValue: '',
-               description: 'Extra cmake arguments for every develop scenario, -D<NAME>=<value> entries separated by spaces, for example -DUSE_AWS_LC=ON.')
+               description: 'Extra cmake arguments for every develop scenario, -D<NAME>=<value> entries separated by spaces. Not for the crypto library: each scenario picks it.')
     }
 
     stages {
@@ -132,11 +263,29 @@ pipeline {
                         if (!isValidCmakeArgs(extraCmakeArgsForTrack(track))) {
                             error "Invalid ${track.toUpperCase()}_EXTRA_CMAKE_ARGS '${extraCmakeArgsForTrack(track)}'. Use -D<NAME>=<value> entries separated by spaces."
                         }
+                        if (setsCryptoLibrary(extraCmakeArgsForTrack(track))) {
+                            error "${track.toUpperCase()}_EXTRA_CMAKE_ARGS '${extraCmakeArgsForTrack(track)}' sets a crypto library option. Each scenario picks its crypto library in SCENARIOS, so leave it out of the track arguments."
+                        }
                         echo "${track}: webrtc-c ref ${webrtcRefForTrack(track)}, extra cmake args: ${extraCmakeArgsForTrack(track) ?: 'none'}"
+                    }
+                    for (def scenario in SCENARIOS) {
+                        if (!CRYPTO_LIBRARIES.contains(scenario.cryptoLibrary)) {
+                            error "Scenario ${scenario.runnerLabel} has cryptoLibrary '${scenario.cryptoLibrary}'. Use one of ${CRYPTO_LIBRARIES.join(', ')}."
+                        }
                     }
                 }
                 checkout([$class: 'GitSCM', branches: [[name: GIT_HASH ]],
                           userRemoteConfigs: [[url: GIT_URL]]])
+                script {
+                    // The runners build the canary from this checkout. Stop before touching a runner if it cannot
+                    // build a crypto library a scenario asks for, for example a commit from before CANARY_USE_AWS_LC.
+                    def canaryCmake = readFile('canary/webrtc-c/CMakeLists.txt')
+                    for (def scenario in SCENARIOS) {
+                        if (!canaryCmake.contains("option(CANARY_USE_${scenario.cryptoLibrary}")) {
+                            error "The canary on ${GIT_HASH} has no CANARY_USE_${scenario.cryptoLibrary} option, which ${scenario.runnerLabel} needs. Merge the canary change on ${GIT_HASH} first."
+                        }
+                    }
+                }
             }
         }
 
@@ -190,129 +339,12 @@ pipeline {
                         }
 
                         script {
-                            // Every scenario runs once per SDK track. See spawnScenario() for how the
+                            // Every SCENARIOS entry runs once per SDK track. See spawnScenario() for how the
                             // develop track keeps its channels, IoT things and metrics apart.
                             for (def track in SDK_TRACKS) {
-                                spawnScenario(NEXT_AVAILABLE_RUNNER, track, "WebrtcPeriodicOpenSSL", "OpenSSLPeriodic", [
-                                    booleanParam(name: 'USE_TURN', value: true),
-                                    booleanParam(name: 'FORCE_TURN', value: true),
-                                    booleanParam(name: 'TRICKLE_ICE', value: true),
-                                    booleanParam(name: 'USE_IOT', value: true),
-                                    booleanParam(name: 'USE_MBEDTLS', value: false),
-                                    string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
-                                    string(name: 'MASTER_NODE_LABEL', value: "openssl-master"),
-                                    string(name: 'VIEWER_NODE_LABEL', value: "openssl-viewer"),
-                                ])
-
-                                spawnScenario(NEXT_AVAILABLE_RUNNER, track, "WebrtcLongRunningOpenSSL", "WebrtcLongRunning", [
-                                    booleanParam(name: 'USE_TURN', value: true),
-                                    booleanParam(name: 'TRICKLE_ICE', value: true),
-                                    booleanParam(name: 'USE_IOT', value: true),
-                                    booleanParam(name: 'USE_MBEDTLS', value: false),
-                                    string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
-                                    string(name: 'MASTER_NODE_LABEL', value: "openssl-master"),
-                                    string(name: 'VIEWER_NODE_LABEL', value: "openssl-viewer"),
-                                ])
-
-                                spawnScenario(NEXT_AVAILABLE_RUNNER, track, "WebrtcPeriodicStaticMbedTLS", "MbedTLSPeriodic", [
-                                    booleanParam(name: 'USE_TURN', value: true),
-                                    booleanParam(name: 'FORCE_TURN', value: true),
-                                    booleanParam(name: 'TRICKLE_ICE', value: true),
-                                    booleanParam(name: 'USE_IOT', value: false),
-                                    booleanParam(name: 'USE_MBEDTLS', value: true),
-                                    string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
-                                    string(name: 'MASTER_NODE_LABEL', value: "mbedtls-master"),
-                                    string(name: 'VIEWER_NODE_LABEL', value: "mbedtls-viewer"),
-                                ])
-
-                                spawnScenario(NEXT_AVAILABLE_RUNNER, track, "WebrtcLongRunningStaticMbedTLS", "WebrtcLongRunning", [
-                                    booleanParam(name: 'USE_TURN', value: true),
-                                    booleanParam(name: 'FORCE_TURN', value: true),
-                                    booleanParam(name: 'TRICKLE_ICE', value: true),
-                                    booleanParam(name: 'USE_IOT', value: false),
-                                    booleanParam(name: 'USE_MBEDTLS', value: true),
-                                    string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
-                                    string(name: 'MASTER_NODE_LABEL', value: "mbedtls-master"),
-                                    string(name: 'VIEWER_NODE_LABEL', value: "mbedtls-viewer"),
-                                ])
-
-                                spawnScenario(NEXT_AVAILABLE_RUNNER, track, "WebrtcPeriodicOpenSSL-H265", "OpenSSLPeriodic-H265", [
-                                    booleanParam(name: 'USE_TURN', value: true),
-                                    booleanParam(name: 'FORCE_TURN', value: true),
-                                    booleanParam(name: 'TRICKLE_ICE', value: true),
-                                    booleanParam(name: 'USE_IOT', value: true),
-                                    booleanParam(name: 'USE_MBEDTLS', value: false),
-                                    string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
-                                    string(name: 'VIDEO_CODEC', value: "h265"),
-                                    string(name: 'MASTER_NODE_LABEL', value: "openssl-h265-master"),
-                                    string(name: 'VIEWER_NODE_LABEL', value: "openssl-h265-viewer"),
-                                ])
-
-                                spawnScenario(NEXT_AVAILABLE_RUNNER, track, "WebrtcLongRunningOpenSSL-H265", "WebrtcLongRunning-H265", [
-                                    booleanParam(name: 'USE_TURN', value: true),
-                                    booleanParam(name: 'TRICKLE_ICE', value: true),
-                                    booleanParam(name: 'USE_IOT', value: true),
-                                    booleanParam(name: 'USE_MBEDTLS', value: false),
-                                    string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
-                                    string(name: 'VIDEO_CODEC', value: "h265"),
-                                    string(name: 'MASTER_NODE_LABEL', value: "openssl-h265-master"),
-                                    string(name: 'VIEWER_NODE_LABEL', value: "openssl-h265-viewer"),
-                                ])
-
-                                spawnScenario(NEXT_AVAILABLE_RUNNER, track, "WebrtcPeriodicStaticMbedTLS-H265", "MbedTLSPeriodic-H265", [
-                                    booleanParam(name: 'USE_TURN', value: true),
-                                    booleanParam(name: 'TRICKLE_ICE', value: true),
-                                    booleanParam(name: 'USE_IOT', value: false),
-                                    booleanParam(name: 'USE_MBEDTLS', value: true),
-                                    string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
-                                    string(name: 'VIDEO_CODEC', value: "h265"),
-                                    string(name: 'MASTER_NODE_LABEL', value: "mbedtls-h265-master"),
-                                    string(name: 'VIEWER_NODE_LABEL', value: "mbedtls-h265-viewer"),
-                                ])
-
-                                spawnScenario(NEXT_AVAILABLE_RUNNER, track, "WebrtcLongRunningStaticMbedTLS-H265", "WebrtcLongRunning-H265", [
-                                    booleanParam(name: 'USE_TURN', value: true),
-                                    booleanParam(name: 'TRICKLE_ICE', value: true),
-                                    booleanParam(name: 'USE_IOT', value: false),
-                                    booleanParam(name: 'USE_MBEDTLS', value: true),
-                                    string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
-                                    string(name: 'VIDEO_CODEC', value: "h265"),
-                                    string(name: 'MASTER_NODE_LABEL', value: "mbedtls-h265-master"),
-                                    string(name: 'VIEWER_NODE_LABEL', value: "mbedtls-h265-viewer"),
-                                ])
-
-                                spawnScenario(NEXT_AVAILABLE_RUNNER, track, "SignalingStaticPeriodic", "SignalingPeriodic", [
-                                    booleanParam(name: 'IS_SIGNALING', value: true),
-                                    booleanParam(name: 'USE_IOT', value: false),
-                                    booleanParam(name: 'USE_MBEDTLS', value: false),
-                                    string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
-                                    string(name: 'MASTER_NODE_LABEL', value: "signaling"),
-                                    // TODO: should not need viewer node label for signaling. If not set, Jenkins pipeline will crash
-                                    //       because it's used to defined an agent
-                                    string(name: 'VIEWER_NODE_LABEL', value: "signaling"),
-                                ])
-
-                                spawnScenario(NEXT_AVAILABLE_RUNNER, track, "SignalingLongRunning", "SignalingLongRunning", [
-                                    booleanParam(name: 'IS_SIGNALING', value: true),
-                                    booleanParam(name: 'USE_IOT', value: true),
-                                    booleanParam(name: 'USE_MBEDTLS', value: false),
-                                    string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
-                                    string(name: 'MASTER_NODE_LABEL', value: "signaling"),
-                                    // TODO: should not need viewer node label for signaling. If not set, Jenkins pipeline will crash
-                                    //       because it's used to defined an agent
-                                    string(name: 'VIEWER_NODE_LABEL', value: "signaling"),
-                                ])
-
-                                spawnScenario(NEXT_AVAILABLE_RUNNER, track, "WebrtcPeriodicProfiling", "WebrtcProfiling", [
-                                    booleanParam(name: 'USE_TURN', value: true),
-                                    booleanParam(name: 'TRICKLE_ICE', value: true),
-                                    booleanParam(name: 'USE_IOT', value: false),
-                                    booleanParam(name: 'USE_MBEDTLS', value: false),
-                                    booleanParam(name: 'IS_PROFILING', value: true),
-                                    string(name: 'DURATION_IN_SECONDS', value: PERIODIC_PROFILING_DURATION_IN_SECONDS.toString()),
-                                    string(name: 'MASTER_NODE_LABEL', value: "profiling"),
-                                    string(name: 'VIEWER_NODE_LABEL', value: "profiling"),
-                                ])
+                                for (def scenario in SCENARIOS) {
+                                    spawnScenario(NEXT_AVAILABLE_RUNNER, track, scenario)
+                                }
                             }
                         }
                     }

@@ -1,12 +1,12 @@
 #!/bin/bash
 # setup-develop-track.sh
 #
-# One-time AWS setup for the develop SDK track of the WebRTC canary. The develop track appends "Develop" to every
-# RUNNER_LABEL, so it needs its own copies of the resources the release track already has:
+# One-time AWS setup for the WebRTC canary's SDK tracks. Every P2P scenario runs on both tracks, and the develop
+# track appends "Develop" to every RUNNER_LABEL, so the script creates:
 #
-#   1. IoT thing, thing type, role, role alias and policies for each P2P IoT scenario (via
+#   1. IoT thing, thing type, role, role alias and policies for each P2P IoT scenario on both tracks (via
 #      generate-iot-credential.sh). The runner creates a fresh certificate every run with cert_setup.sh. The thing
-#      must already exist.
+#      must already exist. Run the script again after adding an IoT scenario to jobs/orchestrator.groovy.
 #   2. A signaling channel, a stream and the channel-to-stream media storage link for each storage scenario of the
 #      develop storage job. The storage master and the consumer do not create the stream or the link themselves.
 #
@@ -36,9 +36,11 @@ ROLLING_JOBS=("webrtc-canary-runner-0" "webrtc-canary-runner-1")
 STORAGE_JOB="webrtc-storage-canary-runner-develop"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-# RUNNER_LABELs of the release scenarios that run with USE_IOT=true (see jobs/orchestrator.groovy).
+# RUNNER_LABELs, without the Develop suffix, of the P2P scenarios that run with USE_IOT=true (see SCENARIOS in
+# jobs/orchestrator.groovy).
 IOT_LABELS=(
     "WebrtcPeriodicOpenSSL"
+    "WebrtcPeriodicAwsLc"
     "WebrtcLongRunningOpenSSL"
     "WebrtcPeriodicOpenSSL-H265"
     "WebrtcLongRunningOpenSSL-H265"
@@ -129,7 +131,9 @@ fi
 
 for job in "${ROLLING_JOBS[@]}"; do
     for label in "${IOT_LABELS[@]}"; do
-        setup_iot "${job}-${label}${SUFFIX}"
+        for track_suffix in "" "${SUFFIX}"; do
+            setup_iot "${job}-${label}${track_suffix}"
+        done
     done
 done
 for entry in "${STORAGE_LABELS[@]}"; do

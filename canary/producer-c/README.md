@@ -112,6 +112,8 @@ Orchestration is a process of permuting a set of the canary configurations and d
 Note that here, the jobs run an end to end scenario from producer SDK to [java parser based consumer SDK](https://github.com/aws-samples/amazon-kinesis-video-streams-demos/tree/master/canary/consumer-java). 
 Orchestrator script can be found [here](https://github.com/aws-samples/amazon-kinesis-video-streams-demos/blob/master/canary/producer-c/jobs/orchestrator.groovy)
 
+The orchestrator starts every entry of `SCENARIOS` in `jobs/orchestrator.groovy` once on each SDK track, release and develop. A new scenario is one entry, and it runs on both tracks. The develop track builds PIC and Producer C from the `*_DEVELOP_REF` parameters and appends `Develop` to `RUNNER_LABEL`, so its metrics never mix with the release numbers.
+
 #### Update Flow
 
 Finally, our canary is up and running. But, now, we want to make changes to the canary or update the SDK version without shutting down the whole canary.

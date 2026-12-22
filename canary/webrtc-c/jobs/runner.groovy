@@ -19,7 +19,7 @@ def isValidGitRef(ref) {
     return ref ==~ /[A-Za-z0-9._\/-]+/
 }
 
-// Extra cmake arguments for either track, for example -DUSE_AWS_LC=ON to build webrtc-c with AWS-LC.
+// Extra cmake arguments for either track. The crypto library is CRYPTO_LIBRARY, not an extra argument.
 // The string goes on the shell command line, so only -D<NAME>=<value> entries made of safe characters are allowed.
 @NonCPS
 def isValidCmakeArgs(args) {
@@ -33,6 +33,23 @@ def isValidCmakeArgs(args) {
 def extraCmakeArgs() {
     def args = params.EXTRA_CMAKE_ARGS?.trim()
     return args ? args.split(/\s+/).join(' ') : ''
+}
+
+// Crypto library webrtc-c builds with. The orchestrator sets CRYPTO_LIBRARY for each scenario. A run rescheduled by
+// a runner build from before CRYPTO_LIBRARY carries only USE_MBEDTLS.
+CRYPTO_LIBRARIES = ['OPENSSL', 'MBEDTLS', 'AWS_LC']
+
+def cryptoLibrary() {
+    return params.CRYPTO_LIBRARY?.trim() ?: (params.USE_MBEDTLS ? 'MBEDTLS' : 'OPENSSL')
+}
+
+// The canary's CANARY_USE_<LIBRARY> cmake options, with only the chosen library ON.
+def cryptoCmakeArgs(library) {
+    def args = []
+    for (def name in CRYPTO_LIBRARIES) {
+        args << "-DCANARY_USE_${name}=${name == library ? 'ON' : 'OFF'}"
+    }
+    return args.join(' ')
 }
 
 // Scenario parameters every run needs. A run started by hand with the defaults has them all empty, fails within a
@@ -55,6 +72,9 @@ def paramProblems() {
     if (!isValidCmakeArgs(params.EXTRA_CMAKE_ARGS)) {
         problems << "invalid EXTRA_CMAKE_ARGS '${params.EXTRA_CMAKE_ARGS}', use -D<NAME>=<value> entries separated by spaces"
     }
+    if (!CRYPTO_LIBRARIES.contains(cryptoLibrary())) {
+        problems << "invalid CRYPTO_LIBRARY '${cryptoLibrary()}', use one of ${CRYPTO_LIBRARIES.join(', ')}"
+    }
     // A Develop label on the release track, or the reverse, writes into the other track's channels and metrics.
     // This is what a build gets when Jenkins drops SDK_TRACK because the job does not declare it yet.
     def label = params.RUNNER_LABEL?.toString() ?: ''
@@ -70,17 +90,14 @@ def retryDelaySeconds() {
     return (value ==~ /\d+/) ? value.toInteger() : 60
 }
 
-def buildWebRTCProject(useMbedTLS, thing_prefix) {
-    echo 'Flag set to ' + useMbedTLS
+def buildWebRTCProject(library, thing_prefix) {
+    echo "Crypto library: ${library}"
     checkout([$class: 'GitSCM', branches: [[name: params.GIT_HASH ]],
               userRemoteConfigs: [[url: params.GIT_URL]]])
 
     // cert_setup.sh runs with AWS_PROFILE=default: it uses the node's default AWS profile, as before, not the STS credentials exported in this build.
-    def configureCmd = "cmake .. -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=\"\$PWD\" -DKVS_WEBRTC_C_REF='${webrtcRef()}' ${extraCmakeArgs()}"
-    if (useMbedTLS) {
-      echo 'Using mbedtls'
-      configureCmd += " -DCANARY_USE_OPENSSL=OFF -DCANARY_USE_MBEDTLS=ON"
-    }
+    // The crypto library arguments go last, so the scenario's library wins over any extra argument.
+    def configureCmd = "cmake .. -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=\"\$PWD\" -DKVS_WEBRTC_C_REF='${webrtcRef()}' ${extraCmakeArgs()} ${cryptoCmakeArgs(library)}"
 
     sh """
         cd ./canary/webrtc-c/scripts &&
@@ -114,7 +131,7 @@ def buildPeer(isMaster, params) {
     RUNNING_NODES_IN_BUILDING++
 
     def thing_prefix = "${env.JOB_NAME}-${params.RUNNER_LABEL}"
-    buildWebRTCProject(params.USE_MBEDTLS, thing_prefix)
+    buildWebRTCProject(cryptoLibrary(), thing_prefix)
 
     RUNNING_NODES_IN_BUILDING--
 
@@ -169,7 +186,7 @@ def buildSignaling(params) {
         }
     }
     def thing_prefix = "${env.JOB_NAME}-${params.RUNNER_LABEL}"
-    buildWebRTCProject(params.USE_MBEDTLS, thing_prefix)
+    buildWebRTCProject(cryptoLibrary(), thing_prefix)
 
     def scripts_dir = "$WORKSPACE/canary/webrtc-c/scripts"
     def endpoint = "${scripts_dir}/iot-credential-provider.txt"
@@ -213,7 +230,7 @@ pipeline {
         booleanParam(name: 'IS_PROFILING')
         booleanParam(name: 'TRICKLE_ICE')
         booleanParam(name: 'USE_IOT')
-        booleanParam(name: 'USE_MBEDTLS', defaultValue: false)
+        booleanParam(name: 'USE_MBEDTLS', defaultValue: false, description: 'Read only when CRYPTO_LIBRARY is empty, for runs rescheduled by runner builds from before CRYPTO_LIBRARY.')
         booleanParam(name: 'DEBUG_LOG_SDP', defaultValue: true)
         string(name: 'LOG_GROUP_NAME')
         string(name: 'MASTER_NODE_LABEL')
@@ -229,7 +246,8 @@ pipeline {
         booleanParam(name: 'FIRST_ITERATION', defaultValue: true)
         choice(name: 'SDK_TRACK', choices: ["release", "develop"], description: 'release builds webrtc-c main. develop builds webrtc-c develop.')
         string(name: 'WEBRTC_C_REF', defaultValue: '', description: 'webrtc-c branch, tag or SHA. Empty uses the track default.')
-        string(name: 'EXTRA_CMAKE_ARGS', defaultValue: '', description: 'Extra cmake arguments, -D<NAME>=<value> entries separated by spaces, for example -DUSE_AWS_LC=ON.')
+        string(name: 'EXTRA_CMAKE_ARGS', defaultValue: '', description: 'Extra cmake arguments, -D<NAME>=<value> entries separated by spaces. CRYPTO_LIBRARY picks the crypto library.')
+        string(name: 'CRYPTO_LIBRARY', defaultValue: '', description: 'Crypto library webrtc-c builds with: OPENSSL, MBEDTLS or AWS_LC. The orchestrator sets it for each scenario.')
     }
 
     environment {
@@ -269,7 +287,7 @@ pipeline {
             steps {
                 script {
                     currentBuild.displayName = "${params.RUNNER_LABEL} [#${BUILD_NUMBER}]"
-                    currentBuild.description = "Executed on: ${NODE_NAME}\nSDK track: ${sdkTrack()}\nwebrtc-c ref: ${webrtcRef()}\nExtra cmake args: ${extraCmakeArgs() ?: 'none'}\n"
+                    currentBuild.description = "Executed on: ${NODE_NAME}\nSDK track: ${sdkTrack()}\nwebrtc-c ref: ${webrtcRef()}\nCrypto library: ${cryptoLibrary()}\nExtra cmake args: ${extraCmakeArgs() ?: 'none'}\n"
                 }
             }
         }
@@ -385,6 +403,7 @@ pipeline {
                       string(name: 'SDK_TRACK', value: params.SDK_TRACK),
                       string(name: 'WEBRTC_C_REF', value: params.WEBRTC_C_REF),
                       string(name: 'EXTRA_CMAKE_ARGS', value: params.EXTRA_CMAKE_ARGS),
+                      string(name: 'CRYPTO_LIBRARY', value: cryptoLibrary()),
                       booleanParam(name: 'FIRST_ITERATION', value: false)
                     ]
 

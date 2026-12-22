@@ -41,8 +41,8 @@ approveSignatures([
  */
 def orchestratorParameters = {
     stringParam('WEBRTC_DEVELOP_REF', 'develop', 'webrtc-c branch, tag or SHA for the develop track, for example a feature branch. The release track always builds main.')
-    stringParam('RELEASE_EXTRA_CMAKE_ARGS', '', 'Extra cmake arguments for every release scenario, -D<NAME>=<value> entries separated by spaces, for example -DUSE_AWS_LC=ON.')
-    stringParam('DEVELOP_EXTRA_CMAKE_ARGS', '', 'Extra cmake arguments for every develop scenario, -D<NAME>=<value> entries separated by spaces, for example -DUSE_AWS_LC=ON.')
+    stringParam('RELEASE_EXTRA_CMAKE_ARGS', '', 'Extra cmake arguments for every release scenario, -D<NAME>=<value> entries separated by spaces. Not for the crypto library: each scenario picks it.')
+    stringParam('DEVELOP_EXTRA_CMAKE_ARGS', '', 'Extra cmake arguments for every develop scenario, -D<NAME>=<value> entries separated by spaces. Not for the crypto library: each scenario picks it.')
 }
 
 def runnerParameters = {
@@ -53,7 +53,7 @@ def runnerParameters = {
     booleanParam('IS_PROFILING', false)
     booleanParam('TRICKLE_ICE', false)
     booleanParam('USE_IOT', false)
-    booleanParam('USE_MBEDTLS', false)
+    booleanParam('USE_MBEDTLS', false, 'Read only when CRYPTO_LIBRARY is empty, for runs rescheduled by runner builds from before CRYPTO_LIBRARY.')
     booleanParam('DEBUG_LOG_SDP', true)
     stringParam('LOG_GROUP_NAME', '')
     stringParam('MASTER_NODE_LABEL', '')
@@ -69,7 +69,8 @@ def runnerParameters = {
     booleanParam('FIRST_ITERATION', true)
     choiceParam('SDK_TRACK', ['release', 'develop'], 'release builds webrtc-c main. develop builds webrtc-c develop.')
     stringParam('WEBRTC_C_REF', '', 'webrtc-c branch, tag or SHA. Empty uses the track default.')
-    stringParam('EXTRA_CMAKE_ARGS', '', 'Extra cmake arguments, -D<NAME>=<value> entries separated by spaces, for example -DUSE_AWS_LC=ON.')
+    stringParam('EXTRA_CMAKE_ARGS', '', 'Extra cmake arguments, -D<NAME>=<value> entries separated by spaces. CRYPTO_LIBRARY picks the crypto library.')
+    stringParam('CRYPTO_LIBRARY', '', 'Crypto library webrtc-c builds with: OPENSSL, MBEDTLS or AWS_LC. The orchestrator sets it for each scenario.')
 }
 
 pipelineJob("${NAMESPACE}-orchestrator") {
