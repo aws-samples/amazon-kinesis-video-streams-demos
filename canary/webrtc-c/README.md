@@ -216,6 +216,6 @@ To change the build itself, pass extra cmake arguments, for example `-DUSE_AWS_L
 
 Before the first develop run, create the develop IoT things and storage streams once with `scripts/setup-develop-track.sh` (dry run by default, `--apply` to create). Pick the canary account with `AWS_PROFILE` and confirm it with `EXPECTED_ACCOUNT`, for example `AWS_PROFILE=canary-admin EXPECTED_ACCOUNT=<account id> ./setup-develop-track.sh --apply`. The script stops if the credentials belong to another account.
 
-To build a specific ref locally, pass it to CMake: `cmake .. -DKVS_WEBRTC_C_REF=develop`.
+Do not start a runner job by hand. Only the orchestrator starts runners, with every scenario parameter set. A runner run with an empty scenario parameter, or a `Develop` label on the release track, fails at `Validate parameters` and does not reschedule itself.
 
-`dashboards/webrtc-c-develop-dashboard.json` is a CloudWatch dashboard body with the WebRTC C SDK and Storage WebRTC C SDK graphs of the KVS SDK Diagnose Dashboard wiki page, pointed at the develop labels.
+To build a specific ref locally, pass it to CMake: `cmake .. -DKVS_WEBRTC_C_REF=develop`.
