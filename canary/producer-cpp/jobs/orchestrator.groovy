@@ -95,6 +95,60 @@ def developRefParams() {
     return refParams
 }
 
+// SDK tracks. Every entry of SCENARIOS runs once on each track, so a new scenario is one SCENARIOS entry. The develop
+// track builds PIC, Producer C and Producer CPP from the *_DEVELOP_REF parameters and appends DEVELOP_LABEL_SUFFIX to
+// RUNNER_LABEL and CANARY_STREAM_NAME, so its ProducerCppCanaryType values never mix with the release numbers.
+// Develop IoT jobs use their own things (see runner iotPrefix).
+SDK_TRACKS = ["release", "develop"]
+DEVELOP_LABEL_SUFFIX = "Develop"
+
+// Every canary scenario. runnerLabel is the ProducerCppCanaryType value and streamName the CANARY_STREAM_NAME.
+// params are the scenario's other runner parameters. The orchestrator starts each entry on every SDK track.
+// There is no per-scenario track list.
+SCENARIOS = [
+    [runnerLabel: "Longrun", streamName: "Continuous-Longrun", params: [
+        booleanParam(name: 'USE_IOT', value: false),
+        string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
+        string(name: 'PRODUCER_NODE_LABEL', value: "producer-cpp-uw2"),
+        string(name: 'CANARY_TYPE', value: "Realtime"),
+        string(name: 'FRAGMENT_SIZE_IN_BYTES', value: FRAGMENT_SIZE_IN_BYTES.toString()),
+        string(name: 'AWS_DEFAULT_REGION', value: AWS_DEFAULT_REGION),
+        string(name: 'CANARY_RUN_SCENARIO', value: "Continuous"),
+    ]],
+    [runnerLabel: "Periodic", streamName: "Continuous-Periodic", params: [
+        booleanParam(name: 'USE_IOT', value: false),
+        string(name: 'CANARY_DURATION_IN_SECONDS', value: SHORT_RUN_DURATION_IN_SECONDS.toString()),
+        string(name: 'PRODUCER_NODE_LABEL', value: "producer-cpp-uw2"),
+        string(name: 'CANARY_TYPE', value: "Realtime"),
+        string(name: 'FRAGMENT_SIZE_IN_BYTES', value: FRAGMENT_SIZE_IN_BYTES.toString()),
+        string(name: 'AWS_DEFAULT_REGION', value: AWS_DEFAULT_REGION),
+        string(name: 'CANARY_RUN_SCENARIO', value: "Continuous"),
+    ]],
+    [runnerLabel: "Longrun", streamName: "Continuous-Longrun", params: [
+        booleanParam(name: 'USE_IOT', value: true),
+        string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
+        string(name: 'PRODUCER_NODE_LABEL', value: "producer-cpp-uw2"),
+        string(name: 'CANARY_TYPE', value: "Realtime"),
+        string(name: 'FRAGMENT_SIZE_IN_BYTES', value: FRAGMENT_SIZE_IN_BYTES.toString()),
+        string(name: 'AWS_DEFAULT_REGION', value: AWS_DEFAULT_REGION),
+        string(name: 'CANARY_RUN_SCENARIO', value: "Continuous"),
+    ]],
+]
+
+// Starts one SCENARIOS entry on one track, with that track's refs and extra cmake arguments.
+def spawnScenario(job, track, scenario) {
+    def suffix = track == "develop" ? DEVELOP_LABEL_SUFFIX : ""
+    build(
+        job: job,
+        parameters: COMMON_PARAMS + (track == "develop" ? developRefParams() : releaseParams()) + scenario.params + [
+            string(name: 'KVS_SDK_TRACK', value: track),
+            string(name: 'RUNNER_LABEL', value: scenario.runnerLabel + suffix),
+            string(name: 'CANARY_STREAM_NAME', value: scenario.streamName + suffix),
+        ],
+        wait: false
+    )
+}
+
 NEXT_AVAILABLE_RUNNER = null
 ACTIVE_RUNNERS = [] 
 
@@ -180,107 +234,15 @@ pipeline {
                             COMMON_PARAMS << string(name: 'GIT_HASH', value: gitHash)
                         }
 
-                        // TODO: Use matrix to provide configurability in parameters
-                        build(
-                            job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + releaseParams() + [
-                                booleanParam(name: 'USE_IOT', value: false),
-                                string(name: 'CANARY_STREAM_NAME', value: "Continuous-Longrun"),
-                                string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
-                                string(name: 'PRODUCER_NODE_LABEL', value: "producer-cpp-uw2"),
-                                string(name: 'CANARY_TYPE', value: "Realtime"),
-                                string(name: 'RUNNER_LABEL', value: "Longrun"),
-                                string(name: 'FRAGMENT_SIZE_IN_BYTES', value: FRAGMENT_SIZE_IN_BYTES.toString()),
-                                string(name: 'AWS_DEFAULT_REGION', value: AWS_DEFAULT_REGION),
-                                string(name: 'CANARY_RUN_SCENARIO', value: "Continuous"),
-                            ],
-                            wait: false
-                        )
-
-                        build(
-                            job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + releaseParams() + [
-                                booleanParam(name: 'USE_IOT', value: false),
-                                string(name: 'CANARY_STREAM_NAME', value: "Continuous-Periodic"),
-                                string(name: 'CANARY_DURATION_IN_SECONDS', value: SHORT_RUN_DURATION_IN_SECONDS.toString()),
-                                string(name: 'PRODUCER_NODE_LABEL', value: "producer-cpp-uw2"),
-                                string(name: 'CANARY_TYPE', value: "Realtime"),
-                                string(name: 'RUNNER_LABEL', value: "Periodic"),
-                                string(name: 'FRAGMENT_SIZE_IN_BYTES', value: FRAGMENT_SIZE_IN_BYTES.toString()),
-                                string(name: 'AWS_DEFAULT_REGION', value: AWS_DEFAULT_REGION),
-                                string(name: 'CANARY_RUN_SCENARIO', value: "Continuous"),
-                            ],
-                            wait: false
-                        )
-
-                        build(
-                            job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + releaseParams() + [
-                                booleanParam(name: 'USE_IOT', value: true),
-                                string(name: 'CANARY_STREAM_NAME', value: "Continuous-Longrun"),
-                                string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
-                                string(name: 'PRODUCER_NODE_LABEL', value: "producer-cpp-uw2"),
-                                string(name: 'CANARY_TYPE', value: "Realtime"),
-                                string(name: 'RUNNER_LABEL', value: "Longrun"),
-                                string(name: 'FRAGMENT_SIZE_IN_BYTES', value: FRAGMENT_SIZE_IN_BYTES.toString()),
-                                string(name: 'AWS_DEFAULT_REGION', value: AWS_DEFAULT_REGION),
-                                string(name: 'CANARY_RUN_SCENARIO', value: "Continuous"),
-                            ],
-                            wait: false
-                        )
-
-                        // Develop track: every release scenario above, built from the develop branches of PIC,
-                        // Producer C and Producer CPP, with the same credentials. The *Develop labels are separate
-                        // ProducerCppCanaryType values, so they never mix with the release numbers. Develop IoT
-                        // jobs use their own things (see runner iotPrefix).
-                        build(
-                            job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + developRefParams() + [
-                                booleanParam(name: 'USE_IOT', value: false),
-                                string(name: 'KVS_SDK_TRACK', value: "develop"),
-                                string(name: 'CANARY_STREAM_NAME', value: "Continuous-LongrunDevelop"),
-                                string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
-                                string(name: 'PRODUCER_NODE_LABEL', value: "producer-cpp-uw2"),
-                                string(name: 'CANARY_TYPE', value: "Realtime"),
-                                string(name: 'RUNNER_LABEL', value: "LongrunDevelop"),
-                                string(name: 'FRAGMENT_SIZE_IN_BYTES', value: FRAGMENT_SIZE_IN_BYTES.toString()),
-                                string(name: 'AWS_DEFAULT_REGION', value: AWS_DEFAULT_REGION),
-                                string(name: 'CANARY_RUN_SCENARIO', value: "Continuous"),
-                            ],
-                            wait: false
-                        )
-                        build(
-                            job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + developRefParams() + [
-                                booleanParam(name: 'USE_IOT', value: false),
-                                string(name: 'KVS_SDK_TRACK', value: "develop"),
-                                string(name: 'CANARY_STREAM_NAME', value: "Continuous-PeriodicDevelop"),
-                                string(name: 'CANARY_DURATION_IN_SECONDS', value: SHORT_RUN_DURATION_IN_SECONDS.toString()),
-                                string(name: 'PRODUCER_NODE_LABEL', value: "producer-cpp-uw2"),
-                                string(name: 'CANARY_TYPE', value: "Realtime"),
-                                string(name: 'RUNNER_LABEL', value: "PeriodicDevelop"),
-                                string(name: 'FRAGMENT_SIZE_IN_BYTES', value: FRAGMENT_SIZE_IN_BYTES.toString()),
-                                string(name: 'AWS_DEFAULT_REGION', value: AWS_DEFAULT_REGION),
-                                string(name: 'CANARY_RUN_SCENARIO', value: "Continuous"),
-                            ],
-                            wait: false
-                        )
-                        build(
-                            job: NEXT_AVAILABLE_RUNNER,
-                            parameters: COMMON_PARAMS + developRefParams() + [
-                                booleanParam(name: 'USE_IOT', value: true),
-                                string(name: 'KVS_SDK_TRACK', value: "develop"),
-                                string(name: 'CANARY_STREAM_NAME', value: "Continuous-LongrunDevelop"),
-                                string(name: 'CANARY_DURATION_IN_SECONDS', value: LONG_RUN_DURATION_IN_SECONDS.toString()),
-                                string(name: 'PRODUCER_NODE_LABEL', value: "producer-cpp-uw2"),
-                                string(name: 'CANARY_TYPE', value: "Realtime"),
-                                string(name: 'RUNNER_LABEL', value: "LongrunDevelop"),
-                                string(name: 'FRAGMENT_SIZE_IN_BYTES', value: FRAGMENT_SIZE_IN_BYTES.toString()),
-                                string(name: 'AWS_DEFAULT_REGION', value: AWS_DEFAULT_REGION),
-                                string(name: 'CANARY_RUN_SCENARIO', value: "Continuous"),
-                            ],
-                            wait: false
-                        )
+                        script {
+                            // Every SCENARIOS entry runs once per SDK track. See spawnScenario() for how the
+                            // develop track keeps its labels and IoT things apart.
+                            for (def track in SDK_TRACKS) {
+                                for (def scenario in SCENARIOS) {
+                                    spawnScenario(NEXT_AVAILABLE_RUNNER, track, scenario)
+                                }
+                            }
+                        }
                     }
                 }
 
