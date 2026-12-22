@@ -7,6 +7,21 @@ include(FetchContent)
 
 option(CANARY_USE_OPENSSL "OPenssl" ON)
 option(CANARY_USE_MBEDTLS "MBedtls" OFF)
+option(CANARY_USE_AWS_LC "Build webrtc-c with AWS-LC" OFF)
+
+# The crypto library webrtc-c builds with. Each canary scenario picks one, and its metric label names it.
+# CANARY_USE_MBEDTLS or CANARY_USE_AWS_LC replaces the CANARY_USE_OPENSSL default.
+if(CANARY_USE_AWS_LC AND CANARY_USE_MBEDTLS)
+  message(FATAL_ERROR "CANARY_USE_AWS_LC and CANARY_USE_MBEDTLS are both ON. Pick one crypto library.")
+elseif(CANARY_USE_AWS_LC)
+  set(CANARY_CRYPTO_LIBRARY AWS_LC)
+elseif(CANARY_USE_MBEDTLS)
+  set(CANARY_CRYPTO_LIBRARY MBEDTLS)
+elseif(CANARY_USE_OPENSSL)
+  set(CANARY_CRYPTO_LIBRARY OPENSSL)
+else()
+  message(FATAL_ERROR "No crypto library chosen. Set CANARY_USE_OPENSSL, CANARY_USE_MBEDTLS or CANARY_USE_AWS_LC to ON.")
+endif()
 
 # WebRTC C SDK ref (branch, tag or SHA). The release track uses main. The develop track passes
 # -DKVS_WEBRTC_C_REF=develop, or a feature branch. scripts/build-storage-master.sh reads this default.
@@ -36,24 +51,53 @@ FetchContent_GetProperties(webrtc)
 if(NOT webrtc_POPULATED)
   FetchContent_Populate(webrtc)
   set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
-  if(CANARY_USE_OPENSSL)
-    message(STATUS "Setting USE_OPENSSL to ON for webrtc")
-    set(USE_OPENSSL ON CACHE BOOL "Openssl" FORCE)
-  elseif(CANARY_USE_MBEDTLS)
-    message(STATUS "Setting USE_OPENSSL to OFF and USE_MBEDTLS to ON for webrtc")
-    set(USE_OPENSSL OFF CACHE BOOL "Openssl" FORCE)
-    set(USE_MBEDTLS ON CACHE BOOL "Openssl" FORCE)
+  # Stop when this webrtc-c ref has no option for the chosen library, for example AWS-LC on a release that
+  # predates it. Such a ref ignores the option and builds OpenSSL, which would report under the wrong label.
+  file(STRINGS "${webrtc_SOURCE_DIR}/CMakeLists.txt" CANARY_CRYPTO_OPTION
+       REGEX "^[ \t]*option[ \t]*[(][ \t]*USE_${CANARY_CRYPTO_LIBRARY}[ \t]")
+  if(NOT CANARY_CRYPTO_OPTION)
+    message(FATAL_ERROR "webrtc-c ${KVS_WEBRTC_C_REF} has no USE_${CANARY_CRYPTO_LIBRARY} option, so it cannot build "
+                        "with ${CANARY_CRYPTO_LIBRARY}.")
   endif()
+  # Turn on exactly one of webrtc-c's crypto options. A -DUSE_<LIBRARY> value given on the command line does not
+  # change the library. Pick it with CANARY_USE_<LIBRARY>.
+  foreach(CANARY_LIB OPENSSL MBEDTLS AWS_LC)
+    if(CANARY_LIB STREQUAL CANARY_CRYPTO_LIBRARY)
+      set(USE_${CANARY_LIB} ON CACHE BOOL "Set by the canary from CANARY_USE_${CANARY_LIB}" FORCE)
+    else()
+      if(USE_${CANARY_LIB})
+        message(WARNING "Ignoring USE_${CANARY_LIB}=ON. The canary builds webrtc-c with ${CANARY_CRYPTO_LIBRARY}.")
+      endif()
+      set(USE_${CANARY_LIB} OFF CACHE BOOL "Set by the canary from CANARY_USE_${CANARY_LIB}" FORCE)
+    endif()
+  endforeach()
+  message(STATUS "Building webrtc-c ${KVS_WEBRTC_C_REF} with ${CANARY_CRYPTO_LIBRARY}")
   set(BUILD_SAMPLE OFF)
   add_subdirectory(${webrtc_SOURCE_DIR} ${webrtc_BINARY_DIR} EXCLUDE_FROM_ALL)
 endif()
 
-# Print the crypto library webrtc-c resolved to, whatever extra cmake arguments the run passed.
-if(USE_AWS_LC AND USE_AWS_LC_FIPS)
+# webrtc-c can turn its crypto options on and off itself, for example USE_AWS_LC_FIPS turns on USE_AWS_LC. Stop if
+# it settled on another library than the one the canary asked for.
+if(USE_AWS_LC)
+  set(CANARY_WEBRTC_CRYPTO_LIBRARY AWS_LC)
+elseif(USE_MBEDTLS)
+  set(CANARY_WEBRTC_CRYPTO_LIBRARY MBEDTLS)
+elseif(USE_OPENSSL)
+  set(CANARY_WEBRTC_CRYPTO_LIBRARY OPENSSL)
+else()
+  set(CANARY_WEBRTC_CRYPTO_LIBRARY NONE)
+endif()
+if(NOT CANARY_WEBRTC_CRYPTO_LIBRARY STREQUAL CANARY_CRYPTO_LIBRARY)
+  message(FATAL_ERROR "The canary asked webrtc-c for ${CANARY_CRYPTO_LIBRARY}, but webrtc-c is set up for "
+                      "${CANARY_WEBRTC_CRYPTO_LIBRARY}. Check the extra cmake arguments.")
+endif()
+
+# Print the crypto library webrtc-c builds with.
+if(CANARY_CRYPTO_LIBRARY STREQUAL "AWS_LC" AND USE_AWS_LC_FIPS)
   set(CANARY_WEBRTC_CRYPTO "AWS-LC FIPS, ${AWSLC_CRYPTO_LIBRARY}")
-elseif(USE_AWS_LC)
+elseif(CANARY_CRYPTO_LIBRARY STREQUAL "AWS_LC")
   set(CANARY_WEBRTC_CRYPTO "AWS-LC, ${AWSLC_CRYPTO_LIBRARY}")
-elseif(CANARY_USE_MBEDTLS)
+elseif(CANARY_CRYPTO_LIBRARY STREQUAL "MBEDTLS")
   set(CANARY_WEBRTC_CRYPTO "mbedTLS")
 else()
   set(CANARY_WEBRTC_CRYPTO "OpenSSL, ${OPENSSL_CRYPTO_LIBRARY}")
