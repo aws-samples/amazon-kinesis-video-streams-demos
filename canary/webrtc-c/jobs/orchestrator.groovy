@@ -14,6 +14,10 @@ DEVELOP_LABEL_SUFFIX = "Develop"
 // CANARY_USE_<LIBRARY>. On a webrtc-c ref without that library, for example AWS_LC on a release from before
 // AWS-LC support, the canary stops at configure and names the ref.
 CRYPTO_LIBRARIES = ["OPENSSL", "MBEDTLS", "AWS_LC"]
+// Jenkins node labels for the P2P scenarios. Every scenario runs its master on a P2P_MASTER_NODE_LABEL node and its
+// viewer on a P2P_VIEWER_NODE_LABEL node, whatever its crypto library or codec, so media always crosses two hosts.
+P2P_MASTER_NODE_LABEL = "webrtc-p2p-master"
+P2P_VIEWER_NODE_LABEL = "webrtc-p2p-viewer"
 PERIODIC_DURATION_IN_SECONDS = 90
 PERIODIC_PROFILING_DURATION_IN_SECONDS = 90
 LONG_RUNNING_DURATION_IN_SECONDS = 0
@@ -40,8 +44,8 @@ SCENARIOS = [
         booleanParam(name: 'TRICKLE_ICE', value: true),
         booleanParam(name: 'USE_IOT', value: true),
         string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
-        string(name: 'MASTER_NODE_LABEL', value: "openssl-master"),
-        string(name: 'VIEWER_NODE_LABEL', value: "openssl-viewer"),
+        string(name: 'MASTER_NODE_LABEL', value: P2P_MASTER_NODE_LABEL),
+        string(name: 'VIEWER_NODE_LABEL', value: P2P_VIEWER_NODE_LABEL),
     ]],
     // The OpenSSL periodic scenario with webrtc-c built on AWS-LC, so the two compare directly.
     [runnerLabel: "WebrtcPeriodicAwsLc", scenarioLabel: "AwsLcPeriodic", cryptoLibrary: "AWS_LC", params: [
@@ -50,16 +54,16 @@ SCENARIOS = [
         booleanParam(name: 'TRICKLE_ICE', value: true),
         booleanParam(name: 'USE_IOT', value: true),
         string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
-        string(name: 'MASTER_NODE_LABEL', value: "openssl-master"),
-        string(name: 'VIEWER_NODE_LABEL', value: "openssl-viewer"),
+        string(name: 'MASTER_NODE_LABEL', value: P2P_MASTER_NODE_LABEL),
+        string(name: 'VIEWER_NODE_LABEL', value: P2P_VIEWER_NODE_LABEL),
     ]],
     [runnerLabel: "WebrtcLongRunningOpenSSL", scenarioLabel: "WebrtcLongRunning", cryptoLibrary: "OPENSSL", params: [
         booleanParam(name: 'USE_TURN', value: true),
         booleanParam(name: 'TRICKLE_ICE', value: true),
         booleanParam(name: 'USE_IOT', value: true),
         string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
-        string(name: 'MASTER_NODE_LABEL', value: "openssl-master"),
-        string(name: 'VIEWER_NODE_LABEL', value: "openssl-viewer"),
+        string(name: 'MASTER_NODE_LABEL', value: P2P_MASTER_NODE_LABEL),
+        string(name: 'VIEWER_NODE_LABEL', value: P2P_VIEWER_NODE_LABEL),
     ]],
     [runnerLabel: "WebrtcPeriodicStaticMbedTLS", scenarioLabel: "MbedTLSPeriodic", cryptoLibrary: "MBEDTLS", params: [
         booleanParam(name: 'USE_TURN', value: true),
@@ -67,8 +71,8 @@ SCENARIOS = [
         booleanParam(name: 'TRICKLE_ICE', value: true),
         booleanParam(name: 'USE_IOT', value: false),
         string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
-        string(name: 'MASTER_NODE_LABEL', value: "mbedtls-master"),
-        string(name: 'VIEWER_NODE_LABEL', value: "mbedtls-viewer"),
+        string(name: 'MASTER_NODE_LABEL', value: P2P_MASTER_NODE_LABEL),
+        string(name: 'VIEWER_NODE_LABEL', value: P2P_VIEWER_NODE_LABEL),
     ]],
     [runnerLabel: "WebrtcLongRunningStaticMbedTLS", scenarioLabel: "WebrtcLongRunning", cryptoLibrary: "MBEDTLS", params: [
         booleanParam(name: 'USE_TURN', value: true),
@@ -76,8 +80,8 @@ SCENARIOS = [
         booleanParam(name: 'TRICKLE_ICE', value: true),
         booleanParam(name: 'USE_IOT', value: false),
         string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
-        string(name: 'MASTER_NODE_LABEL', value: "mbedtls-master"),
-        string(name: 'VIEWER_NODE_LABEL', value: "mbedtls-viewer"),
+        string(name: 'MASTER_NODE_LABEL', value: P2P_MASTER_NODE_LABEL),
+        string(name: 'VIEWER_NODE_LABEL', value: P2P_VIEWER_NODE_LABEL),
     ]],
     [runnerLabel: "WebrtcPeriodicOpenSSL-H265", scenarioLabel: "OpenSSLPeriodic-H265", cryptoLibrary: "OPENSSL", params: [
         booleanParam(name: 'USE_TURN', value: true),
@@ -86,8 +90,8 @@ SCENARIOS = [
         booleanParam(name: 'USE_IOT', value: true),
         string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
         string(name: 'VIDEO_CODEC', value: "h265"),
-        string(name: 'MASTER_NODE_LABEL', value: "openssl-h265-master"),
-        string(name: 'VIEWER_NODE_LABEL', value: "openssl-h265-viewer"),
+        string(name: 'MASTER_NODE_LABEL', value: P2P_MASTER_NODE_LABEL),
+        string(name: 'VIEWER_NODE_LABEL', value: P2P_VIEWER_NODE_LABEL),
     ]],
     [runnerLabel: "WebrtcLongRunningOpenSSL-H265", scenarioLabel: "WebrtcLongRunning-H265", cryptoLibrary: "OPENSSL", params: [
         booleanParam(name: 'USE_TURN', value: true),
@@ -95,8 +99,8 @@ SCENARIOS = [
         booleanParam(name: 'USE_IOT', value: true),
         string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
         string(name: 'VIDEO_CODEC', value: "h265"),
-        string(name: 'MASTER_NODE_LABEL', value: "openssl-h265-master"),
-        string(name: 'VIEWER_NODE_LABEL', value: "openssl-h265-viewer"),
+        string(name: 'MASTER_NODE_LABEL', value: P2P_MASTER_NODE_LABEL),
+        string(name: 'VIEWER_NODE_LABEL', value: P2P_VIEWER_NODE_LABEL),
     ]],
     [runnerLabel: "WebrtcPeriodicStaticMbedTLS-H265", scenarioLabel: "MbedTLSPeriodic-H265", cryptoLibrary: "MBEDTLS", params: [
         booleanParam(name: 'USE_TURN', value: true),
@@ -104,8 +108,8 @@ SCENARIOS = [
         booleanParam(name: 'USE_IOT', value: false),
         string(name: 'DURATION_IN_SECONDS', value: PERIODIC_DURATION_IN_SECONDS.toString()),
         string(name: 'VIDEO_CODEC', value: "h265"),
-        string(name: 'MASTER_NODE_LABEL', value: "mbedtls-h265-master"),
-        string(name: 'VIEWER_NODE_LABEL', value: "mbedtls-h265-viewer"),
+        string(name: 'MASTER_NODE_LABEL', value: P2P_MASTER_NODE_LABEL),
+        string(name: 'VIEWER_NODE_LABEL', value: P2P_VIEWER_NODE_LABEL),
     ]],
     [runnerLabel: "WebrtcLongRunningStaticMbedTLS-H265", scenarioLabel: "WebrtcLongRunning-H265", cryptoLibrary: "MBEDTLS", params: [
         booleanParam(name: 'USE_TURN', value: true),
@@ -113,8 +117,8 @@ SCENARIOS = [
         booleanParam(name: 'USE_IOT', value: false),
         string(name: 'DURATION_IN_SECONDS', value: LONG_RUNNING_DURATION_IN_SECONDS.toString()),
         string(name: 'VIDEO_CODEC', value: "h265"),
-        string(name: 'MASTER_NODE_LABEL', value: "mbedtls-h265-master"),
-        string(name: 'VIEWER_NODE_LABEL', value: "mbedtls-h265-viewer"),
+        string(name: 'MASTER_NODE_LABEL', value: P2P_MASTER_NODE_LABEL),
+        string(name: 'VIEWER_NODE_LABEL', value: P2P_VIEWER_NODE_LABEL),
     ]],
     [runnerLabel: "SignalingStaticPeriodic", scenarioLabel: "SignalingPeriodic", cryptoLibrary: "OPENSSL", params: [
         booleanParam(name: 'IS_SIGNALING', value: true),
