@@ -168,7 +168,14 @@ Required Script Signature Approvals:
 
 Create Nodes with the following labels:
 
-TODO
+| Label | What runs there |
+|---|---|
+| `webrtc-p2p-master` | The master of every P2P scenario |
+| `webrtc-p2p-viewer` | The viewer of every P2P scenario |
+| `profiling` | The master and the viewer of the profiling scenario, and the orchestrator itself |
+| `signaling` | The signaling scenarios |
+
+Put `webrtc-p2p-master` and `webrtc-p2p-viewer` on different nodes, so the media of every P2P scenario crosses two hosts. Each P2P scenario takes one `webrtc-p2p-master` executor and one `webrtc-p2p-viewer` executor on each SDK track. During a rollout the old and the new runner both run for an hour, so give each label twice that many executors. The labels are set in `jobs/orchestrator.groovy`.
 
 ### Architecture
 
