@@ -8,16 +8,21 @@
 
 set -euo pipefail
 
-CONSUMER_HOME="${HOME}/webrtc-c-storage-master"
-REPO_DIR="${CONSUMER_HOME}/repo"
+# One persistent home per SDK track: webrtc-c-storage-master (release) and webrtc-c-storage-master-develop.
+CONSUMER_HOMES=("${HOME}/webrtc-c-storage-master" "${HOME}/webrtc-c-storage-master-develop")
 
 echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') [cleanup-consumer] Starting cleanup"
 
-# GetClip MP4 files older than 1 hour
-find "${REPO_DIR}/canary/consumer-java" -name 'clip-*.mp4' -mmin +60 -delete 2>/dev/null || true
+for CONSUMER_HOME in "${CONSUMER_HOMES[@]}"; do
+    REPO_DIR="${CONSUMER_HOME}/repo"
+    [ -d "$REPO_DIR" ] || continue
 
-# Maven build logs if any
-find "${REPO_DIR}/canary/consumer-java" -name '*.log' -mmin +60 -delete 2>/dev/null || true
+    # GetClip MP4 files older than 1 hour
+    find "${REPO_DIR}/canary/consumer-java" -name 'clip-*.mp4' -mmin +60 -delete 2>/dev/null || true
+
+    # Maven build logs if any
+    find "${REPO_DIR}/canary/consumer-java" -name '*.log' -mmin +60 -delete 2>/dev/null || true
+done
 
 # Jenkins workspace leftovers
 # Covers both ~/Jenkins/workspace/webrtc-* (default) and ~/Jenkins/webrtc-* (custom ws() calls)

@@ -68,6 +68,8 @@ To use IoT credential provider to run canaries, navigate to the [scripts directo
 3. Set up IoT credential provider related environment variables by modifying `init.sh` for master and `v_init.sh` for viewer to first use IoT credential provider (set `CANARY_USE_IOT_PROVIDER` to `TRUE`) and run: `./init.sh <thing-name-prefix>` and `./v_init.sh <thing-name-prefix>` respectively.
 4. Run the executable in the build directory by following the build and run instructions above.
 
+Both scripts use the AWS CLI's normal credentials. To use a named profile, set `AWS_PROFILE`, for example `AWS_PROFILE=canary-admin ./cert_setup.sh <thing-name-prefix>`.
+
 ## Cloudwatch Metrics
 
 The default Cloudwatch namespace is **KinesisVideoSDKCanary**. Each metric listed below will be emitted twice, 
@@ -166,7 +168,14 @@ Required Script Signature Approvals:
 
 Create Nodes with the following labels:
 
-TODO
+| Label | What runs there |
+|---|---|
+| `webrtc-p2p-master` | The master of every P2P scenario |
+| `webrtc-p2p-viewer` | The viewer of every P2P scenario |
+| `profiling` | The master and the viewer of the profiling scenario, and the orchestrator itself |
+| `signaling` | The signaling scenarios |
+
+Put `webrtc-p2p-master` and `webrtc-p2p-viewer` on different nodes, so the media of every P2P scenario crosses two hosts. Each P2P scenario takes one `webrtc-p2p-master` executor and one `webrtc-p2p-viewer` executor on each SDK track. During a rollout the old and the new runner both run for an hour, so give each label twice that many executors. The labels are set in `jobs/orchestrator.groovy`.
 
 ### Architecture
 
@@ -194,3 +203,28 @@ Finally, our canary is up and running. But, now, we want to make changes to the 
 To achieve this, the update process uses the rolling update technique:
 
 ![update-flow](./docs/update-flow.png)
+
+#### SDK Tracks
+
+Each scenario runs on two SDK tracks.
+
+| Track | webrtc-c ref | Labels | Storage build dir on the node |
+|---|---|---|---|
+| `release` | `main` | unchanged, for example `OpenSSLPeriodic` | `~/webrtc-c-storage-master` |
+| `develop` | `develop`, or the ref you set | `Develop` appended, for example `OpenSSLPeriodicDevelop` | `~/webrtc-c-storage-master-develop` |
+
+The runners name channels, streams, IoT things and log streams after `RUNNER_LABEL`, and the CloudWatch label dimension (`WebRTCSDKCanaryLabel`, `StorageWebRTCSDKCanaryLabel`) after `SCENARIO_LABEL`. The suffix keeps the two tracks apart.
+
+P2P and signaling scenarios: the orchestrator starts every entry of `SCENARIOS` in `jobs/orchestrator.groovy` once per track. A new scenario is one entry, and it runs on both tracks. To run a feature branch on the develop track, start the orchestrator with **Build with Parameters** and set `WEBRTC_DEVELOP_REF` to the branch, tag or SHA. The rolling update then moves all develop scenarios to that ref. The release track always builds `main`.
+
+Each P2P scenario picks the crypto library webrtc-c builds with: `OPENSSL`, `MBEDTLS` or `AWS_LC` (`cryptoLibrary` in `SCENARIOS`). The runner passes it to the canary's cmake as `CANARY_USE_<LIBRARY>`. A webrtc-c ref without that library stops the build at configure, for example `webrtc-c main has no USE_AWS_LC option, so it cannot build with AWS_LC.` The scenario then fails on that track until the ref supports the library. It never builds another library under its label.
+
+Storage scenarios: `storage_runner.groovy` jobs are cron-triggered and take their parameters from the Jenkins job. The develop track is a copy of the release storage job named `webrtc-storage-canary-runner-develop`, with `SDK_TRACK=develop` and `Develop` appended to `RUNNER_LABEL` and `SCENARIO_LABEL` in every cron entry. Set `WEBRTC_C_REF` on that job to run a feature branch. The runner refuses a develop run whose labels do not end in `Develop`.
+
+To change the build itself, pass extra cmake arguments. On the orchestrator, set `RELEASE_EXTRA_CMAKE_ARGS` or `DEVELOP_EXTRA_CMAKE_ARGS` for that track's scenarios. They cannot pick the crypto library: the orchestrator stops if they set `USE_OPENSSL`, `USE_MBEDTLS`, `USE_AWS_LC` or one of their variants. On a storage job, release or develop, set `EXTRA_CMAKE_ARGS`, for example `-DUSE_AWS_LC=ON`. Only `-D<NAME>=<value>` entries separated by spaces are accepted. A change rebuilds the storage master. Some arguments do not fit every storage scenario. For example, `-DUSE_AWS_LC=ON` fails an MbedTLS storage master because webrtc-c does not allow both.
+
+Before the first run of a new IoT scenario, and before the first develop run, create the IoT things and the develop storage streams once with `scripts/setup-develop-track.sh`. It creates the IoT things of both tracks and skips the ones that exist (dry run by default, `--apply` to create). Pick the canary account with `AWS_PROFILE` and confirm it with `EXPECTED_ACCOUNT`, for example `AWS_PROFILE=canary-admin EXPECTED_ACCOUNT=<account id> ./setup-develop-track.sh --apply`. The script stops if the credentials belong to another account.
+
+Do not start a runner job by hand. Only the orchestrator starts runners, with every scenario parameter set. A runner run with an empty scenario parameter, or a `Develop` label on the release track, fails at `Validate parameters` and does not reschedule itself.
+
+To build a specific ref locally, pass it to CMake: `cmake .. -DKVS_WEBRTC_C_REF=develop`.

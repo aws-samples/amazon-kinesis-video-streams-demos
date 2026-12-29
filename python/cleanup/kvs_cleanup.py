@@ -16,6 +16,23 @@ SLEEP_DURATION_MS = 1 / MAX_REQUESTS_PER_SEC
 MAX_REQUESTS_UPDATE_MEDIA_STORAGE_CONFIGURATION = 5
 SLEEP_DURATION_MS_UPDATE_MEDIA_STORAGE_CONFIGURATION = 1 / MAX_REQUESTS_UPDATE_MEDIA_STORAGE_CONFIGURATION
 
+# Two cleanup runs at once can collide on the same resource. If the other run already deleted it
+# (ResourceNotFoundException) or is deleting it (VersionMismatchException), stop and let that run
+# finish. Rarely, both runs stop at once. The next run cleans up the rest.
+COLLISION_ERROR_CODES = ('ResourceNotFoundException', 'VersionMismatchException')
+
+
+class AnotherRunIsCleaningUp(Exception):
+    pass
+
+
+def handled_by_another_run(error):
+    # A stream that the other run deletes at the same moment gives ResourceInUseException,
+    # "The requested stream is not active."
+    return (error['Code'] in COLLISION_ERROR_CODES or
+            (error['Code'] == 'ResourceInUseException' and 'is not active' in error.get('Message', '')))
+
+
 # Create a Kinesis Video client
 client = boto3.client('kinesisvideo')
 
@@ -71,6 +88,8 @@ def delete_old_test_streams(stream_regex: str, dry_run: bool, time_threshold):
                                 # Try again when rate limited
                                 sleep(SLEEP_DURATION_MS * (attempt + 1))
                                 continue
+                            elif handled_by_another_run(e.response['Error']):
+                                raise AnotherRunIsCleaningUp(stream_arn) from e
                             elif (e.response['Error']['Code'] == 'ResourceInUseException' and
                                   'Disable MediaStorageConfiguration to delete the stream' in e.response['Error'][
                                       'Message']):
@@ -142,6 +161,8 @@ def delete_old_test_channels(channel_regex: str, dry_run: bool, time_threshold):
                                 # Try again when rate limited
                                 sleep(SLEEP_DURATION_MS * (attempt + 1))
                                 continue
+                            elif handled_by_another_run(e.response['Error']):
+                                raise AnotherRunIsCleaningUp(channel_arn) from e
                             elif (e.response['Error']['Code'] == 'ResourceInUseException' and
                                   'Disable MediaStorageConfiguration to delete the channel' in e.response['Error'][
                                       'Message']):
@@ -203,10 +224,14 @@ def main():
     time_threshold = datetime.now(timezone.utc) - timedelta(hours=args.age_hours)
 
     print(f"Running with args: {args}")
-    total, deleted = delete_old_test_streams(args.stream_regex, args.dry_run, time_threshold)
-    print(f"Deleted {deleted} out of {total} streams")
-    total, deleted = delete_old_test_channels(args.channel_regex, args.dry_run, time_threshold)
-    print(f"Deleted {deleted} out of {total} signaling channels")
+    try:
+        total, deleted = delete_old_test_streams(args.stream_regex, args.dry_run, time_threshold)
+        print(f"Deleted {deleted} out of {total} streams")
+        total, deleted = delete_old_test_channels(args.channel_regex, args.dry_run, time_threshold)
+        print(f"Deleted {deleted} out of {total} signaling channels")
+    except AnotherRunIsCleaningUp as e:
+        print(f"Stopping: another cleanup run is deleting the same resources ({e})")
+        return
     print("Cleanup complete.")
 
 

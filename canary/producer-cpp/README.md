@@ -38,6 +38,10 @@ The demo comprises of a simple sample that uses GStreamer-generated frames to ca
 
 `./kvsProducerSampleCloudwatch`	
 
+## Jenkins canary
+
+The orchestrator in `jobs/orchestrator.groovy` starts every entry of `SCENARIOS` once on each SDK track, release and develop. A new scenario is one entry, and it runs on both tracks. The develop track builds PIC, Producer C and Producer CPP from the `*_DEVELOP_REF` parameters and appends `Develop` to `RUNNER_LABEL` and `CANARY_STREAM_NAME`, so its metrics never mix with the release numbers.
+
 ## Configurable Parameters
 The following environment variables can be set to configure the Canary.
 * `CANARY_STREAM_NAME` -- Name of the destination Kinesis video stream
