@@ -1,7 +1,10 @@
 # Viewer and GetClip video verification
 
 `verify.py` compares received video against the H.264 frame set sent by the
-WebRTC storage canary and reports a `storage_availability` verdict.
+WebRTC storage canary and reports a `storage_availability` verdict. The Jenkins
+runners invoke this comparison only for the numbered disk-frame source;
+GStreamer sources do not have a matching reference-frame sequence and are
+therefore skipped.
 
 ## Prerequisites
 

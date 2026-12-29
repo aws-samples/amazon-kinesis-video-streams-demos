@@ -44,9 +44,15 @@ def publishConsumerStorageAvailability(value, region, streamName, scenarioLabel)
             --region '${region}' \
             --metric-data \
                 'MetricName=ConsumerStorageAvailability,Value=${value},Unit=Count,Dimensions=[{Name=StorageWebRTCSDKCanaryStreamName,Value=${streamName}}]' \
-                'MetricName=ConsumerStorageAvailability,Value=${value},Unit=Count,Dimensions=[{Name=StorageWebRTCSDKCanaryLabel,Value=${scenarioLabel}}]'
+                'MetricName=ConsumerStorageAvailability,Value=${value},Unit=Count,Dimensions=[{Name=StorageWebRTCSDKCanaryLabel,Value=${scenarioLabel}}]' \
+                'MetricName=ConsumerStorageAvailability,Value=${value},Unit=Count,Dimensions=[{Name=StorageWebRTCSDKCanaryStreamName,Value=${streamName}},{Name=StorageWebRTCSDKCanaryLabel,Value=${scenarioLabel}}]'
     """
-    echo "Pushed ConsumerStorageAvailability=${value} to stream and aggregate metric series"
+    echo "Pushed ConsumerStorageAvailability=${value} to stream, aggregate and combined metric series"
+}
+
+def usesDiskMediaSource(value) {
+    def source = value?.toString()?.trim()
+    return !source || source == 'disk'
 }
 
 // Signal flag: set to true when the storage master build is complete and the binary
@@ -164,16 +170,20 @@ def buildConsumerProject() {
         cmp -s '${repoDir}/canary/webrtc-c/scripts/cron/cleanup-consumer.sh' '${env.HOME}/webrtc-c-storage-master/cleanup-consumer.sh' \
             || cp '${repoDir}/canary/webrtc-c/scripts/cron/cleanup-consumer.sh' '${env.HOME}/webrtc-c-storage-master/cleanup-consumer.sh'"""
 
-    // Fetch the video frame set verify.py uses as the SSIM reference (the same set the
-    // master streams). The frames are not in git: fetch-asset-set.sh downloads them from
-    // S3 once into the persistent repo checkout and skips the download when present.
-    sh """
-        export CANARY_ASSET_BUCKET='${params.CANARY_ASSET_BUCKET ?: ''}'
-        export CANARY_ASSET_PREFIX='${params.CANARY_ASSET_PREFIX ?: ''}'
-        export CANARY_ASSET_REGION='${params.CANARY_ASSET_REGION ?: ''}'
-        export AWS_DEFAULT_REGION='${params.AWS_DEFAULT_REGION ?: 'us-west-2'}'
-        chmod +x '${repoDir}/canary/webrtc-c/scripts/fetch-asset-set.sh' 2>/dev/null || true
-        '${repoDir}/canary/webrtc-c/scripts/fetch-asset-set.sh' '${params.STORAGE_ASSET_SET ?: 'h264SampleFrames'}' '${repoDir}/canary/webrtc-c/assets'"""
+    // Disk-media verification compares GetClip output with the numbered H.264
+    // source frames. GStreamer sources do not use those frames, so do not fetch
+    // or run sample-frame verification for them.
+    if (usesDiskMediaSource(params.CANARY_MEDIA_SOURCE)) {
+        sh """
+            export CANARY_ASSET_BUCKET='${params.CANARY_ASSET_BUCKET ?: ''}'
+            export CANARY_ASSET_PREFIX='${params.CANARY_ASSET_PREFIX ?: ''}'
+            export CANARY_ASSET_REGION='${params.CANARY_ASSET_REGION ?: ''}'
+            export AWS_DEFAULT_REGION='${params.AWS_DEFAULT_REGION ?: 'us-west-2'}'
+            chmod +x '${repoDir}/canary/webrtc-c/scripts/fetch-asset-set.sh' 2>/dev/null || true
+            '${repoDir}/canary/webrtc-c/scripts/fetch-asset-set.sh' '${params.STORAGE_ASSET_SET ?: 'h264SampleFrames'}' '${repoDir}/canary/webrtc-c/assets'"""
+    } else {
+        echo "Skipping consumer reference-frame fetch for GStreamer media source '${params.CANARY_MEDIA_SOURCE}'"
+    }
 }
 
 def withRunnerWrapper(envs, fn) {
@@ -221,9 +231,10 @@ def runViewerSessions(viewerId = "", waitMinutes = 2, viewerCount = "1", stagger
             // The viewer's SSIM verifier needs the same H.264 frame set as the sender.
             // Both it and the optional fake-microphone WAV live in the persistent viewer
             // cache because per-build workspaces are reaped hourly.
+            def verifyDiskMedia = usesDiskMediaSource(params.CANARY_MEDIA_SOURCE)
             def viewerAssetSet = params.STORAGE_ASSET_SET ?: 'h264SampleFrames'
             def viewerAssetDir = "${env.HOME}/JS-viewer-build/assets"
-            def viewerSourceFrames = "${viewerAssetDir}/${viewerAssetSet}"
+            def viewerSourceFrames = verifyDiskMedia ? "${viewerAssetDir}/${viewerAssetSet}" : ''
             def viewerAudioFile = "${viewerAssetDir}/audio-source.wav"
             sh """
                 export CANARY_ASSET_BUCKET='${params.CANARY_ASSET_BUCKET ?: ''}'
@@ -231,9 +242,13 @@ def runViewerSessions(viewerId = "", waitMinutes = 2, viewerCount = "1", stagger
                 export CANARY_ASSET_REGION='${params.CANARY_ASSET_REGION ?: ''}'
                 export AWS_DEFAULT_REGION='${params.AWS_DEFAULT_REGION ?: 'us-west-2'}'
                 chmod +x ./canary/webrtc-c/scripts/fetch-asset-set.sh 2>/dev/null || true
-                if ! ./canary/webrtc-c/scripts/fetch-asset-set.sh '${viewerAssetSet}' '${viewerAssetDir}'; then
-                    echo "ERROR: ${viewerAssetSet} is required for viewer video verification"
-                    exit 1
+                if [ '${verifyDiskMedia}' = 'true' ]; then
+                    if ! ./canary/webrtc-c/scripts/fetch-asset-set.sh '${viewerAssetSet}' '${viewerAssetDir}'; then
+                        echo "ERROR: ${viewerAssetSet} is required for viewer video verification"
+                        exit 1
+                    fi
+                else
+                    echo "Skipping viewer reference-frame fetch for GStreamer media source '${params.CANARY_MEDIA_SOURCE}'"
                 fi
                 if ! ./canary/webrtc-c/scripts/fetch-asset-set.sh audio-source.wav '${viewerAssetDir}'; then
                     if [ '${sendAudio}' = 'true' ]; then
@@ -298,6 +313,7 @@ def runViewerSessions(viewerId = "", waitMinutes = 2, viewerCount = "1", stagger
                         export METRIC_SUFFIX="${metricSuffixValue}"
                         export KEEP_RECORDING="${params.KEEP_RECORDING}"
                         export JS_PAGE_URL="${params.JS_BRANCH ?: 'master'}"
+                        export CANARY_MEDIA_SOURCE="${params.CANARY_MEDIA_SOURCE ?: ''}"
                         export VIDEO_VERIFY_SOURCE_FRAMES="${viewerSourceFrames}"
                         export VIEWER_SEND_AUDIO="${sendAudio}"
                         export VIEWER_AUDIO_FILE="${viewerAudioFile}"
@@ -406,6 +422,7 @@ def buildStorageCanary(isConsumer, params) {
     ]
 
     def repoDir = "${env.HOME}/webrtc-c-storage-master/repo"
+    def verifyStorageRecording = params.VIDEO_VERIFY_ENABLED && usesDiskMediaSource(params.CANARY_MEDIA_SOURCE)
 
     def consumerEnvs = [
         'JAVA_HOME': "/opt/jdk-11.0.20",
@@ -413,7 +430,7 @@ def buildStorageCanary(isConsumer, params) {
         'AWS_DEFAULT_REGION': params.AWS_DEFAULT_REGION,
         'CANARY_STREAM_NAME': "${env.JOB_NAME}-${params.RUNNER_LABEL}",
         'CANARY_DURATION_IN_SECONDS': "${params.DURATION_IN_SECONDS.toInteger() + 120}",
-        'VIDEO_VERIFY_ENABLED': params.VIDEO_VERIFY_ENABLED?.toString() ?: 'false',
+        'VIDEO_VERIFY_ENABLED': verifyStorageRecording.toString(),
         'CANARY_CLIP_OUTPUT_PATH': "${repoDir}/canary/consumer-java/clip-${START_TIMESTAMP}.mp4",
         'CONTROL_PLANE_URI': params.ENDPOINT ?: ''
     ]
@@ -478,6 +495,11 @@ def buildStorageCanary(isConsumer, params) {
                 cd '${repoDir}/canary/consumer-java'
                 java -classpath target/aws-kinesisvideo-producer-sdk-canary-consumer-1.0-SNAPSHOT.jar:\$(cat tmp_jar) -Daws.accessKeyId=\${AWS_ACCESS_KEY_ID} -Daws.secretKey=\${AWS_SECRET_ACCESS_KEY} -Daws.sessionToken=\${AWS_SESSION_TOKEN} com.amazon.kinesis.video.canary.consumer.WebrtcStorageCanaryConsumer
             """
+        }
+
+        if (!verifyStorageRecording) {
+            echo "Skipping consumer video verification for media source '${params.CANARY_MEDIA_SOURCE ?: 'disk'}'"
+            return
         }
 
         // Run video verification on the GetClip MP4

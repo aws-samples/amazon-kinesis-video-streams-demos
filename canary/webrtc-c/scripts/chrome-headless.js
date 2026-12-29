@@ -138,6 +138,11 @@ class ViewerCanaryTest {
     return `${baseName}_${this.viewerId}${this.metricSuffix}`;
   }
 
+  usesDiskMediaSource() {
+    const source = (process.env.CANARY_MEDIA_SOURCE || 'disk').trim();
+    return source === '' || source === 'disk';
+  }
+
   // Helper function to extract ICE candidate type from candidate string
   extractIceCandidateType(text) {
     // Look for DEBUG log containing ICE candidate details
@@ -993,7 +998,13 @@ class ViewerCanaryTest {
   }
 
   async startRecordingInternal(page, expectedVideoTrackId) {
-    if (this.isRecording) return true;
+    if (this.isRecording) {
+      if (this.activeRecordingSegment?.videoTrackId === expectedVideoTrackId) {
+        return true;
+      }
+      log(`Video track changed from ${this.activeRecordingSegment?.videoTrackId || 'unknown'} to ${expectedVideoTrackId}; rotating recording segment`);
+      await this.stopRecordingInternal(page);
+    }
 
     // exposeFunction can only be called once per page. The segment ID makes the
     // sink immutable: a late chunk can never be redirected to a newer segment.
@@ -1176,6 +1187,11 @@ class ViewerCanaryTest {
   }
 
   async runVideoVerification() {
+    if (!this.usesDiskMediaSource()) {
+      log(`Skipping sample-frame video verification for GStreamer media source '${process.env.CANARY_MEDIA_SOURCE}'`);
+      return;
+    }
+
     // A recorder finalization error means at least one segment may be partial or
     // omitted. Never let the remaining files produce a healthy session verdict.
     if (this.recordingFinalizationFailed) {
@@ -1321,6 +1337,13 @@ class ViewerCanaryTest {
     
     this.everReceivedFrames = true;
 
+    if (!this.usesDiskMediaSource()) {
+      this.framesReceived = true;
+      this.lastRecordedVideoTrackId = videoTrackId;
+      log(`Skipping MediaRecorder for GStreamer media source '${process.env.CANARY_MEDIA_SOURCE}'`);
+      return;
+    }
+
     // Start recording the exact live video track that triggered detection. If the
     // SDK replaced it between detection and recorder creation, leave detection
     // re-armed so the monitor loop can retry with the replacement track.
@@ -1368,7 +1391,7 @@ class ViewerCanaryTest {
       
       const unrecordedVideoTrackId = (frameStats.activeVideoTrackIds || [])
         .find((trackId) => trackId !== this.lastRecordedVideoTrackId);
-      if (unrecordedVideoTrackId && !this.framesReceived) {
+      if (unrecordedVideoTrackId && (!this.framesReceived || this.usesDiskMediaSource())) {
         await this.handleVideoDetection(page, unrecordedVideoTrackId);
       }
       

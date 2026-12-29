@@ -145,11 +145,11 @@ def validate_segment_sequence(segment_frame_numbers, segment_frame_counts=None,
             start = frame_numbers[0]
             end = frame_numbers[-1]
         else:
-            # Use the full first/last one-second windows, not their medians.
-            # Median boundaries would hide roughly one second at each side and
-            # could admit a two-second duplicate interval between segments.
-            start = min(frame_numbers[:3])
-            end = max(frame_numbers[-3:])
+            # Use a median-of-three to reject one in-range OCR outlier, then
+            # expand by one 1 FPS sample interval so the estimated boundaries
+            # still include the full first/last second of each segment.
+            start = max(1, int(np.median(frame_numbers[:3])) - FPS)
+            end = min(TOTAL_SOURCE_FRAMES, int(np.median(frame_numbers[-3:])) + FPS)
         ranges.append((start, end))
         if end < start:
             return False, ranges, (
