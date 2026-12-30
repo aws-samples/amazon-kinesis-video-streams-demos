@@ -593,6 +593,8 @@ def buildStorageCanary(isConsumer, params) {
                 echo "Pushed ConsumerSSIM avg=${avgSsim}, min=${minSsim}, max=${maxSsim}"
 
                 echo "GetClip MP4 preserved at: ${clipPath}"
+            } catch (FlowInterruptedException err) {
+                throw err
             } catch (err) {
                 echo "Consumer video verification failed: ${err.getMessage()}"
                 if (!availabilityPublished) {
