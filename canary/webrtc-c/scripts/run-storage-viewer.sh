@@ -9,6 +9,8 @@
 #   JOB_NAME, RUNNER_LABEL, AWS_DEFAULT_REGION, DURATION_IN_SECONDS
 #   ENDPOINT (optional), METRIC_SUFFIX (optional), VIEWER_ID (optional)
 #   JS_PAGE_URL (optional) — branch name or full URL
+#   CANARY_MEDIA_SOURCE (optional): empty/disk enables sample-frame verification
+#   VIDEO_VERIFY_SOURCE_FRAMES — absolute path to the selected H.264 frame set
 
 set -euo pipefail
 
