@@ -45,6 +45,16 @@ MASTER_READY = false
 // The master waits for this before starting the C binary (used in VO Mixed Viewers).
 VIEWER_STARTED = false
 
+// This runner has one SDK track, but the SDK ref can be overridden for
+// migration validation or feature-branch testing. Empty uses main.
+def webrtcRef() {
+    return params.WEBRTC_C_REF?.trim() ?: 'main'
+}
+
+def isValidGitRef(ref) {
+    return ref ==~ /[A-Za-z0-9._][A-Za-z0-9._\/-]*/
+}
+
 // @NonCPS prevents Jenkins CPS from trying to serialize local variables in this
 // method.  java.util.regex.Matcher is NOT serializable — holding one across a CPS
 // step boundary (sh, sleep, echo …) causes NotSerializableException and kills the
@@ -88,6 +98,7 @@ def buildWebRTCProject(thing_prefix) {
         export CANARY_ASSET_REGION='${params.CANARY_ASSET_REGION ?: ''}'
         export AWS_DEFAULT_REGION='${params.AWS_DEFAULT_REGION ?: 'us-west-2'}'
         export CANARY_MEDIA_SOURCE='${params.CANARY_MEDIA_SOURCE ?: ''}'
+        export WEBRTC_C_REF='${webrtcRef()}'
         chmod a+x '${repoDir}/canary/webrtc-c/scripts/build-storage-master.sh' &&
         '${repoDir}/canary/webrtc-c/scripts/build-storage-master.sh' '${params.GIT_URL}' '${params.GIT_HASH}'"""
 
@@ -548,6 +559,7 @@ pipeline {
         string(name: 'DURATION_IN_SECONDS', defaultValue: '156')
         string(name: 'GIT_URL', defaultValue: 'https://github.com/aws-samples/amazon-kinesis-video-streams-demos.git')
         string(name: 'GIT_HASH', defaultValue: 'metric-implementation')
+        string(name: 'WEBRTC_C_REF', defaultValue: '', description: 'webrtc-c branch, tag or SHA. Empty uses main.')
         string(name: 'AWS_DEFAULT_REGION', defaultValue: 'us-west-2')
         string(name: 'ENDPOINT', defaultValue: '', description: 'Custom endpoint URL (e.g., gamma endpoint)')
         string(name: 'METRIC_SUFFIX', defaultValue: '-gamma')
@@ -605,6 +617,16 @@ pipeline {
     }
 
     stages {
+        stage('Validate parameters') {
+            steps {
+                script {
+                    if (!isValidGitRef(webrtcRef())) {
+                        error "Invalid WEBRTC_C_REF '${webrtcRef()}'"
+                    }
+                }
+            }
+        }
+
         stage('Skip if duplicate') {
             steps {
                 script {
@@ -650,7 +672,7 @@ pipeline {
             steps {
                 script {
                     currentBuild.displayName = "${params.RUNNER_LABEL} [#${BUILD_NUMBER}]"
-                    currentBuild.description = "Endpoint: ${params.ENDPOINT}\nRegion: ${params.AWS_DEFAULT_REGION}"
+                    currentBuild.description = "Endpoint: ${params.ENDPOINT}\nRegion: ${params.AWS_DEFAULT_REGION}\nwebrtc-c ref: ${webrtcRef()}"
                 }
             }
         }
@@ -663,6 +685,7 @@ pipeline {
                     echo "=========================================="
                     echo "Endpoint: ${params.ENDPOINT}"
                     echo "Region: ${params.AWS_DEFAULT_REGION}"
+                    echo "webrtc-c ref: ${webrtcRef()}"
                     echo "Viewer Wait: ${params.VIEWER_WAIT_MINUTES} minutes"
                     echo "Test Type: ${params.IS_STORAGE ? 'Storage Master+Consumer' : params.JS_STORAGE_VIEWER_JOIN ? '1 Viewer' : params.JS_STORAGE_TWO_VIEWERS ? '2 Viewers' : params.JS_STORAGE_THREE_VIEWERS ? '3 Viewers' : 'Unknown'}"
                     echo "=========================================="
@@ -1066,6 +1089,7 @@ pipeline {
                         string(name: 'DURATION_IN_SECONDS', value: params.DURATION_IN_SECONDS),
                         string(name: 'GIT_URL', value: params.GIT_URL),
                         string(name: 'GIT_HASH', value: params.GIT_HASH),
+                        string(name: 'WEBRTC_C_REF', value: webrtcRef()),
                         string(name: 'AWS_DEFAULT_REGION', value: params.AWS_DEFAULT_REGION),
                         string(name: 'ENDPOINT', value: params.ENDPOINT),
                         string(name: 'METRIC_SUFFIX', value: params.METRIC_SUFFIX),
