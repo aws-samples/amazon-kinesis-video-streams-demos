@@ -2,7 +2,8 @@ import jenkins.model.*
 
 RUNNER_JOB_NAME_PREFIX = "webrtc-canary-runner"
 
-// SDK tracks. Every entry of SCENARIOS runs once on each track, so a new scenario is one SCENARIOS entry.
+// SDK tracks. Every entry of SCENARIOS runs once on each track, so a new scenario is one SCENARIOS entry. A track
+// skips the entries whose crypto library its webrtc-c ref cannot build (see CRYPTO_LIBRARIES).
 //   release  builds webrtc-c RELEASE_WEBRTC_C_REF. Labels are unchanged, so the existing dashboards keep working.
 //   develop  builds webrtc-c from the WEBRTC_DEVELOP_REF build parameter (default develop). Labels get
 //            DEVELOP_LABEL_SUFFIX, so the track has its own channels, IoT things and metric dimensions.
@@ -11,9 +12,13 @@ RELEASE_WEBRTC_C_REF = "main"
 DEFAULT_WEBRTC_DEVELOP_REF = "develop"
 DEVELOP_LABEL_SUFFIX = "Develop"
 // Crypto libraries a scenario can build webrtc-c with. The runner passes the choice to the canary's cmake as
-// CANARY_USE_<LIBRARY>. On a webrtc-c ref without that library, for example AWS_LC on a release from before
-// AWS-LC support, the canary stops at configure and names the ref.
+// CANARY_USE_<LIBRARY>. The orchestrator does not start a scenario on a track whose webrtc-c ref has no
+// USE_<LIBRARY> option, for example AWS_LC on a release from before AWS-LC support. It starts the scenario on that
+// track again once the ref has the option.
 CRYPTO_LIBRARIES = ["OPENSSL", "MBEDTLS", "AWS_LC"]
+WEBRTC_C_GIT_URL = 'https://github.com/awslabs/amazon-kinesis-video-streams-webrtc-sdk-c.git'
+// Crypto libraries the webrtc-c ref of each track has a USE_<LIBRARY> option for. Filled in by the Checkout stage.
+TRACK_CRYPTO_LIBRARIES = [:]
 // Jenkins node labels for the P2P scenarios. Every scenario runs its master on a P2P_MASTER_NODE_LABEL node and its
 // viewer on a P2P_VIEWER_NODE_LABEL node, whatever its crypto library or codec, so media always crosses two hosts.
 P2P_MASTER_NODE_LABEL = "webrtc-p2p-master"
@@ -215,6 +220,33 @@ def webrtcRefForTrack(track) {
     return track == "develop" ? webrtcDevelopRef() : RELEASE_WEBRTC_C_REF
 }
 
+// The CRYPTO_LIBRARIES entries webrtc-c has a USE_<LIBRARY> option for at ref. The canary's configure stops on a
+// ref without the option, and a runner build that fails there starts again at once, so it would loop. The ref is
+// checked against git ref characters in the Checkout stage before it reaches the shell.
+def webrtcCryptoLibraries(ref) {
+    def cmake = sh(returnStdout: true, script: """
+        dir="\$(mktemp -d)"
+        trap 'rm -rf "\$dir"' EXIT
+        git -C "\$dir" init -q
+        git -C "\$dir" fetch -q --depth 1 '${WEBRTC_C_GIT_URL}' '${ref}' || {
+            echo "Cannot fetch webrtc-c ref ${ref}. Use a branch, a tag or a full commit SHA." >&2
+            exit 1
+        }
+        git -C "\$dir" show FETCH_HEAD:CMakeLists.txt
+    """)
+    return librariesWithOption(cmake)
+}
+
+// Same match as the canary's CMakeLists.txt: a line that starts with option(USE_<LIBRARY> followed by a space or a
+// tab, so USE_AWS_LC_FIPS does not count as USE_AWS_LC.
+@NonCPS
+def librariesWithOption(cmake) {
+    def lines = cmake.split('\n')
+    return CRYPTO_LIBRARIES.findAll { library ->
+        !lines.every { line -> !(line ==~ /[ \t]*option[ \t]*\([ \t]*USE_${library}[ \t].*/) }
+    }
+}
+
 // Starts one SCENARIOS entry on one track. The develop track appends DEVELOP_LABEL_SUFFIX to RUNNER_LABEL and
 // SCENARIO_LABEL. The runner derives the channel, IoT thing and log stream names from RUNNER_LABEL, and the
 // CloudWatch label dimension from SCENARIO_LABEL, so the two tracks never share resources or metrics.
@@ -290,6 +322,18 @@ pipeline {
                         }
                     }
                 }
+                script {
+                    // The runners build webrtc-c from each track's ref. Find the crypto libraries each ref can build,
+                    // so the spawn loop skips the scenarios it cannot.
+                    for (def track in SDK_TRACKS) {
+                        def ref = webrtcRefForTrack(track)
+                        TRACK_CRYPTO_LIBRARIES[track] = webrtcCryptoLibraries(ref)
+                        if (TRACK_CRYPTO_LIBRARIES[track].isEmpty()) {
+                            error "webrtc-c ${ref} has none of the USE_${CRYPTO_LIBRARIES.join(', USE_')} options in its CMakeLists.txt. Check the ref."
+                        }
+                        echo "${track}: webrtc-c ${ref} can build ${TRACK_CRYPTO_LIBRARIES[track].join(', ')}"
+                    }
+                }
             }
         }
 
@@ -347,7 +391,11 @@ pipeline {
                             // develop track keeps its channels, IoT things and metrics apart.
                             for (def track in SDK_TRACKS) {
                                 for (def scenario in SCENARIOS) {
-                                    spawnScenario(NEXT_AVAILABLE_RUNNER, track, scenario)
+                                    if (TRACK_CRYPTO_LIBRARIES[track].contains(scenario.cryptoLibrary)) {
+                                        spawnScenario(NEXT_AVAILABLE_RUNNER, track, scenario)
+                                    } else {
+                                        echo "Not starting ${scenario.runnerLabel} on ${track}: webrtc-c ${webrtcRefForTrack(track)} has no USE_${scenario.cryptoLibrary} option."
+                                    }
                                 }
                             }
                         }
